@@ -11,7 +11,7 @@
     "postinstall": "prisma generate",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
-    "prisma:deploy": "prisma migrate deploy",
+    "prisma:deploy": "node scripts/migrate-deploy.mjs",
     "db:test:reset": "node scripts/reset-test-db.mjs",
     "vapid": "node scripts/vapid-keys.mjs"
   },
