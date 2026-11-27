@@ -23,7 +23,7 @@ export function BlockedUsersCard() {
 
   let body;
   if (blocks.isPending) body = <Skeleton className="h-14" />;
-  else if (blocks.isError) body = <ErrorState error={blocks.error} onRetry={() => void blocks.refetch()} />;
+  else if (!blocks.data) body = <ErrorState error={blocks.error} onRetry={() => void blocks.refetch()} />;
   else if (blocks.data.length === 0)
     body = (
       <p className="text-sm text-muted" data-testid="blocked-empty">

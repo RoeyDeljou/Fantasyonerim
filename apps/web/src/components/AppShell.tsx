@@ -20,6 +20,17 @@ import { Skeleton, cx } from './ui';
 import { ShellDockProvider } from './ShellDock';
 import { AskAlfie } from './lazySheets';
 import { rememberScroll, watchHistoryScroll } from '@/lib/scroller';
+import { useDbDownAt } from '@/lib/outage';
+import { lazyWhenOpen } from './lazy';
+
+/** The database-outage strip (its own chunk): only fetched once the API reported an outage (lib/outage.ts). */
+const OutageBanner = lazyWhenOpen(
+  () => import('./OutageBanner').then((m) => m.OutageBanner),
+  (p: { open: boolean }) => p.open,
+);
+function OutageSlot() {
+  return <OutageBanner open={useDbDownAt() > 0} />;
+}
 
 type TabKey = 'news' | 'community' | 'myTeam' | 'table' | 'live';
 
@@ -266,6 +277,7 @@ export function AppShell({
           ) : null
         }
       />
+      {ready && <OutageSlot />}
       {canRefresh && (
         <>
           <PullToRefresh refreshing={r.refreshing} onRefresh={() => void r.refresh()} />

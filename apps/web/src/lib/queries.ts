@@ -127,12 +127,25 @@ export const NEWS_HEAD_POLL_MS = 2 * 60_000;
 export const STORIES_POLL_MS = 5 * 60_000;
 
 /**
- * A sleeping API (free hosting tier) takes up to ~60 s to wake: network errors and 5xx keep retrying with backoff
- * for about that long before a screen shows an error. 4xx are real answers and never retried.
+ * A sleeping API (free hosting tier) takes up to ~60 s to wake: network errors and proxy 5xx keep retrying with
+ * backoff for about that long before a screen shows an error. 4xx are real answers and never retried. A 5xx the API
+ * itself answered (its JSON error, e.g. 503 "Database temporarily unavailable") is retried once at most — never before
+ * its Retry-After, and not at all when that is further off than a few seconds — so an outage fails fast and calm
+ * (cached data or a "temporarily unavailable" state), not in a retry storm; the next poll / focus tries again.
  */
 export const QUERY_RETRIES = 6;
-export function queryRetryDelay(attempt: number): number {
-  return Math.min(1_000 * 2 ** attempt, 10_000);
+export const MAX_RETRY_AFTER_MS = 5_000;
+export function queryRetryDelay(attempt: number, error?: unknown): number {
+  const backoff = Math.min(1_000 * 2 ** attempt, 10_000);
+  return isApiError(error) && error.retryAfterMs ? Math.max(backoff, error.retryAfterMs) : backoff;
+}
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  if (isApiError(error)) {
+    if (error.status >= 400 && error.status < 500) return false;
+    if (error.answered && error.status >= 500)
+      return failureCount < 1 && (error.retryAfterMs ?? 0) <= MAX_RETRY_AFTER_MS;
+  }
+  return failureCount < QUERY_RETRIES;
 }
 
 /** Queries restored from the device cache (lib/persist.ts) must outlive its max age in memory too. */
@@ -155,10 +168,7 @@ export function makeQueryClient(): QueryClient {
         staleTime: 30_000,
         refetchOnWindowFocus: true,
         refetchIntervalInBackground: false,
-        retry: (failureCount, error) => {
-          if (isApiError(error) && error.status >= 400 && error.status < 500) return false;
-          return failureCount < QUERY_RETRIES;
-        },
+        retry: shouldRetryQuery,
         retryDelay: queryRetryDelay,
       },
       mutations: { retry: false },

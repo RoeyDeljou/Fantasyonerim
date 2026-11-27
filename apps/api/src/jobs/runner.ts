@@ -9,6 +9,7 @@ import {
   loadIntegration,
   type LoadedIntegration,
 } from '../integrations/store.js';
+import { isDbUnavailableError } from '../db/outage.js';
 import { isQuietHour, QUIET_JOBS_EVERY_MS } from '../perf/keepAlive.js';
 import { getSettings } from '../settings.js';
 import {
@@ -94,6 +95,8 @@ export class JobRunner {
   private integrationsStale = false;
   private settingsCache: { at: number; value: AppSettings } | null = null;
   private readonly checks = new Map<IntegrationId, IntegrationCheckMemory>();
+  /** DB outage mode: ticks are skipped while the circuit is open (one log line per pause / resume). */
+  private paused = false;
 
   constructor(
     private readonly ctx: AppContext,
@@ -120,8 +123,37 @@ export class JobRunner {
     return status;
   }
 
-  /** Runs every due job one after another (bounded memory on small hosts). Returns the jobs that ran. */
+  /**
+   * Runs every due job one after another (bounded memory on small hosts). Returns the jobs that ran. While the
+   * database is unavailable (DB outage circuit open) the tick is skipped without any query or log line; the
+   * circuit's half-open probe is the next tick's first query (at most one per minute).
+   */
   async runDue(): Promise<JobName[]> {
+    if (this.ctx.dbCircuit.isRefusing) {
+      this.pause();
+      return [];
+    }
+    try {
+      const ran = await this.runDueNow();
+      if (this.paused && !this.ctx.dbCircuit.isDown) {
+        this.paused = false;
+        this.log.info('jobs resumed: database reachable again');
+      }
+      return ran;
+    } catch (err) {
+      if (!isDbUnavailableError(err)) throw err;
+      this.pause();
+      return [];
+    }
+  }
+
+  private pause(): void {
+    if (this.paused) return;
+    this.paused = true;
+    this.log.warn('jobs paused: database unavailable (DB outage mode); retried once a minute');
+  }
+
+  private async runDueNow(): Promise<JobName[]> {
     const now = this.ctx.clock.now();
     this.ctx.db.maybeLogHourly(this.log);
     // Quiet hours (night, Israel time): jobs run at most every 30 min.
@@ -134,10 +166,16 @@ export class JobRunner {
     const ran: JobName[] = [];
     for (const [name, job] of this.jobs) {
       if (!this.isDue(job, this.mem(name), now.getTime())) continue;
+      if (this.ctx.dbCircuit.isRefusing) break; // the database went away mid-tick: the rest waits
       const status = await this.execute(job, now, false).catch((err: unknown) => {
+        if (isDbUnavailableError(err)) return 'db_down' as const;
         this.log.error({ job: name, err }, 'job lease failed');
         return 'failed' as const;
       });
+      if (status === 'db_down') {
+        this.pause();
+        break;
+      }
       if (status === 'ok' || status === 'failed') ran.push(name);
     }
     await this.afterBurst(now.getTime());
@@ -325,6 +363,11 @@ export class JobRunner {
       return 'ok';
     } catch (err) {
       if (NEWS_JOBS.has(name)) this.ctx.hot.invalidateNews(); // a partial import is still new news
+      if (isDbUnavailableError(err)) {
+        // DB outage mid-run: nothing can be recorded; the lease expires by itself and the job reruns when due.
+        this.log.warn({ job: name }, 'job interrupted: database unavailable');
+        return 'failed';
+      }
       const message = errorText(err);
       m.lastError = message;
       await prisma.jobLease

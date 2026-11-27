@@ -51,6 +51,8 @@ export const he = {
     internal: 'תקלה בשרת. נסו שוב עוד רגע.',
     title: fatal.he.title,
     network: 'אין חיבור לשרת. בדקו את האינטרנט ונסו שוב.',
+    outageTitle: 'לא זמין זמנית',
+    outage: 'נחזור בקרוב — נסו שוב מאוחר יותר.',
     upstream: 'האתר של FPL לא זמין כרגע (קורה בעיקר סביב הדדליין). נסו שוב עוד רגע.',
     rateLimited: 'יותר מדי בקשות. חכו רגע ונסו שוב.',
     generic: fatal.he.generic,

@@ -14,6 +14,8 @@ import { configureSharpForSmallHost } from './media/variants.js';
 import { startRuntimeMonitor } from './perf/runtime.js';
 import { WebPushProvider } from './push/provider.js';
 import { devSecretsKey, parseSecretsKey } from './secrets.js';
+import { isDbUnavailableError } from './db/outage.js';
+import { settingsSnapshotFileFor } from './settingsFallback.js';
 
 export interface StartServerOptions {
   env: Env;
@@ -107,26 +109,42 @@ export async function startServer({
       webAppUrl: env.WEB_APP_URL ?? null,
       ...mediaUrlConfigFromEnv(env),
       keepAlive: { quietHours: env.DB_QUIET_HOURS },
+      settingsFallback: env.SETTINGS_FALLBACK_JSON,
+      settingsSnapshotFile: settingsSnapshotFileFor(env.DATABASE_URL),
     },
   });
 
   if (!vapid) app.log.warn('VAPID_* not set — push notifications are disabled');
-  // Client defaults (podcast RSS + Apple enabled) exist from the first boot, so the feed fills by itself.
-  await ensureIntegrationRows(prisma);
-  // Deploy-time credentials (never committed) configure a fresh database without manual re-entry.
-  const secretsKey = env.SECRETS_KEY ? parseSecretsKey(env.SECRETS_KEY) : devSecretsKey();
-  const seeded = await seedIntegrationSecrets(prisma, secretsKey, {
-    ...(env.SPOTIFY_CLIENT_ID && env.SPOTIFY_CLIENT_SECRET
-      ? { spotify: { clientId: env.SPOTIFY_CLIENT_ID, clientSecret: env.SPOTIFY_CLIENT_SECRET } }
-      : {}),
-  });
-  if (seeded.length > 0) app.log.info({ seeded }, 'integration credentials seeded from env');
-
   if (!env.SECRETS_KEY) app.log.warn('SECRETS_KEY not set — using an insecure development key');
+  const secretsKey = env.SECRETS_KEY ? parseSecretsKey(env.SECRETS_KEY) : devSecretsKey();
 
-  const admin = await bootstrapAdmin(prisma, env.ADMIN_BOOTSTRAP_USERNAME, env.ADMIN_BOOTSTRAP_PASSWORD);
-  if (admin === 'created')
-    app.log.info({ username: env.ADMIN_BOOTSTRAP_USERNAME }, 'bootstrap admin created');
+  // First-boot seeding. With the database unreachable (DB outage mode) the server still boots and serves what it
+  // can without it; the seeding then runs once the database is back.
+  const seed = async (): Promise<void> => {
+    // Client defaults (podcast RSS + Apple enabled) exist from the first boot, so the feed fills by itself.
+    await ensureIntegrationRows(prisma);
+    // Deploy-time credentials (never committed) configure a fresh database without manual re-entry.
+    const seeded = await seedIntegrationSecrets(prisma, secretsKey, {
+      ...(env.SPOTIFY_CLIENT_ID && env.SPOTIFY_CLIENT_SECRET
+        ? { spotify: { clientId: env.SPOTIFY_CLIENT_ID, clientSecret: env.SPOTIFY_CLIENT_SECRET } }
+        : {}),
+    });
+    if (seeded.length > 0) app.log.info({ seeded }, 'integration credentials seeded from env');
+    const admin = await bootstrapAdmin(prisma, env.ADMIN_BOOTSTRAP_USERNAME, env.ADMIN_BOOTSTRAP_PASSWORD);
+    if (admin === 'created')
+      app.log.info({ username: env.ADMIN_BOOTSTRAP_USERNAME }, 'bootstrap admin created');
+  };
+  const seedOrDefer = async (): Promise<boolean> => {
+    try {
+      await seed();
+      return true;
+    } catch (err) {
+      if (!isDbUnavailableError(err)) throw err;
+      app.dbStatus.failed(err);
+      return false;
+    }
+  };
+  const seededAtBoot = await seedOrDefer();
 
   const scheduler = new JobScheduler(app.jobs, app.log);
   const monitor = startRuntimeMonitor(app.log, () => ({ hot: app.hot.cache.size }));
@@ -145,14 +163,43 @@ export async function startServer({
 
   // Saved captain battles → permanent-captain model (FPL Lad row, one community row). Deliberately after listen():
   // the previous release may still be serving during a deploy and does not know the FPL_LAD enum value.
-  try {
-    const upgraded = await upgradeCaptainKinds(prisma);
-    if (upgraded > 0) {
-      app.hot.invalidateConfig();
-      app.log.info({ upgraded }, 'captain battle entries upgraded');
+  const upgradeBattles = async (): Promise<void> => {
+    try {
+      const upgraded = await upgradeCaptainKinds(prisma);
+      if (upgraded > 0) {
+        app.hot.invalidateConfig();
+        app.log.info({ upgraded }, 'captain battle entries upgraded');
+      }
+    } catch (err) {
+      if (isDbUnavailableError(err)) app.dbStatus.failed(err);
+      else app.log.error({ err }, 'captain battle upgrade failed (retried on the next boot)');
     }
-  } catch (err) {
-    app.log.error({ err }, 'captain battle upgrade failed (retried on the next boot)');
+  };
+  if (seededAtBoot) {
+    await upgradeBattles();
+  } else {
+    app.log.warn(
+      'database unreachable at boot — serving in DB outage mode; boot seeding runs once it is back',
+    );
+    let state: 'waiting' | 'running' | 'done' = 'waiting';
+    app.dbStatus.onRecover(() => {
+      if (state !== 'waiting') return;
+      state = 'running';
+      void seedOrDefer()
+        .then(async (done) => {
+          if (!done) {
+            state = 'waiting';
+            return;
+          }
+          await upgradeBattles();
+          state = 'done';
+          app.log.info('deferred boot seeding done');
+        })
+        .catch((err: unknown) => {
+          state = 'waiting';
+          app.log.error({ err }, 'deferred boot seeding failed');
+        });
+    });
   }
 
   if (env.JOBS_ENABLED) scheduler.start();

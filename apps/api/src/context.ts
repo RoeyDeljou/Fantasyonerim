@@ -4,10 +4,12 @@ import type { IntegrationContext } from '@fant/integrations';
 import type { IntegrationFactories } from './integrations/factories.js';
 import type { MediaUrlMapper } from './media/publicUrl.js';
 import type { MediaStore } from './media/store.js';
+import type { DbCircuit } from './db/outage.js';
 import type { DbActivity } from './perf/dbActivity.js';
 import type { HotData } from './perf/hotData.js';
 import type { PushProvider } from './push/provider.js';
 import type { PushBatchRecorder } from './push/stats.js';
+import type { SettingsFallback, SettingsFallbackJson } from './settingsFallback.js';
 
 /** Injected clock so tests control session expiry and timestamps. */
 export interface Clock {
@@ -74,6 +76,10 @@ export interface AppConfig {
    * back-fill not at all). null = no quiet hours. Nothing keeps the database awake (docs/PERFORMANCE.md).
    */
   keepAlive?: { quietHours: readonly [number, number] | null };
+  /** SETTINGS_FALLBACK_JSON: the settings used while the database is down and no last-known copy exists. */
+  settingsFallback?: SettingsFallbackJson | null;
+  /** Where the last-known settings are persisted for DB outage mode (boot: under the OS temp dir); null = off. */
+  settingsSnapshotFile?: string | null;
 }
 
 /** Everything a route or job needs. Built once in buildApp and passed to each module. */
@@ -99,6 +105,10 @@ export interface AppContext {
   hot: HotData;
   /** Counts the app's queries and estimates Neon's awake time; jobs batch optional DB work while it is awake. */
   db: DbActivity;
+  /** DB outage circuit: open → Prisma calls fail fast with DbUnavailableError (db/outage.ts). */
+  dbCircuit: DbCircuit;
+  /** Last-known / env settings for DB outage mode. */
+  settingsFallback: SettingsFallback;
   /** Evicts a user's cached sessions after a change to the user or their sessions (set by buildApp). */
   forgetUser(userId: string): void;
 }

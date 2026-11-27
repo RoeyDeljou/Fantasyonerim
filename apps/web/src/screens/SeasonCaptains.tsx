@@ -33,7 +33,8 @@ export function SeasonView() {
   const data = season.data;
 
   if (config.isPending) return <SeasonSkeleton />;
-  if (config.isError) return <ErrorState error={config.error} onRetry={() => config.refetch()} />;
+  if (config.isError && !config.data)
+    return <ErrorState error={config.error} onRetry={() => config.refetch()} />;
   if (!leagueSet) return <NoLeague />;
   if (!data) {
     if (season.isError) return <ErrorState error={season.error} onRetry={() => season.refetch()} />;

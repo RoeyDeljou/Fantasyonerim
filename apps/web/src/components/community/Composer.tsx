@@ -250,7 +250,7 @@ function TeamPreviewLoader({ entryId, event }: { entryId: NonNullable<Me['entryI
   const picks = usePicks(entryId, event);
   const entry = useEntry(entryId);
   if (picks.isPending) return <Skeleton className="h-64" />;
-  if (picks.isError) {
+  if (!picks.data) {
     return isApiError(picks.error, 'not_found') ? (
       <EmptyState title={t.myTeam.noData} />
     ) : (

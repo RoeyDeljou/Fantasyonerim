@@ -28,6 +28,8 @@ import { LocalDiskMediaStore, type MediaStore } from './media/store.js';
 import type { PushProvider } from './push/provider.js';
 import { PushBatchRecorder } from './push/stats.js';
 import { DbActivity, trackPrisma } from './perf/dbActivity.js';
+import { DB_RETRY_AFTER_SECONDS, DbCircuit, DbUnavailableError, isDbUnavailableError } from './db/outage.js';
+import { SettingsFallback } from './settingsFallback.js';
 import { HotData } from './perf/hotData.js';
 import { registerConditionalGet } from './perf/http.js';
 import { COMPRESS_THRESHOLD_BYTES } from './perf/hotCache.js';
@@ -57,6 +59,8 @@ declare module 'fastify' {
     hot: HotData;
     /** DB activity tracker (query count, Neon awake-time estimate). */
     db: DbActivity;
+    /** DB outage circuit (in memory, never queries): /health reports `status().db`. */
+    dbStatus: DbCircuit;
   }
 }
 
@@ -125,7 +129,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   // Every query the app sends is counted (DB activity / Neon awake-time estimate). Test setup code keeps using
   // its own untracked client.
   const db = new DbActivity(() => clock.now().getTime());
-  const prisma = trackPrisma(deps.prisma, db);
+  // DB outage mode (db/outage.ts): a connection failure opens the circuit, Prisma calls then fail fast.
+  const dbCircuit = new DbCircuit(() => clock.now().getTime());
+  const prisma = trackPrisma(deps.prisma, db, dbCircuit);
+  const settingsFallback = new SettingsFallback({
+    json: deps.config.settingsFallback ?? null,
+    snapshotFile: deps.config.settingsSnapshotFile ?? null,
+    onWarn: (message, err) => app.log.warn({ err }, message),
+  });
   const ctx: AppContext = {
     prisma,
     fpl: deps.fpl,
@@ -139,8 +150,16 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     media:
       deps.media ?? new LocalDiskMediaStore('./.media', deps.config.apiPublicUrl ?? 'http://localhost:4000'),
     mediaUrl: createMediaUrlMapper(deps.config.mediaOriginBaseUrl, deps.config.mediaPublicBaseUrl),
-    hot: new HotData({ prisma, fpl: deps.fpl, clock }),
+    hot: new HotData({
+      prisma,
+      fpl: deps.fpl,
+      clock,
+      fallback: settingsFallback,
+      isDbDown: () => dbCircuit.isDown,
+    }),
     db,
+    dbCircuit,
+    settingsFallback,
     forgetUser: () => undefined,
   };
   const limits: RateLimitConfig = { ...DEFAULT_RATE_LIMIT, ...deps.config.rateLimit };
@@ -170,6 +189,21 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     }
     if (err instanceof ZodError) {
       return reply.code(400).send(body('bad_request', formatZodIssues(err.issues)));
+    }
+    if (err instanceof DbUnavailableError || isDbUnavailableError(err)) {
+      // A raw connection error that didn't pass through the guarded client (e.g. a transaction's connect) opens
+      // the circuit too. Never cached anywhere (a CDN must not keep the outage), never a 401 (clients keep their
+      // session). Only real connection errors are logged; the circuit logs the outage itself once.
+      if (!(err instanceof DbUnavailableError)) {
+        dbCircuit.failed(err);
+        request.log.warn({ err }, 'database unavailable');
+      }
+      return reply
+        .code(503)
+        .header('retry-after', String(DB_RETRY_AFTER_SECONDS))
+        .header('cache-control', 'no-store')
+        .removeHeader('etag')
+        .send(body('upstream_unavailable', 'Database temporarily unavailable'));
     }
     if (isFplNotFound(err)) {
       return reply.code(404).send(body('not_found', 'That FPL resource does not exist'));
@@ -207,6 +241,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   ctx.hot.setLogger(app.log);
   app.decorate('hot', ctx.hot);
   app.decorate('db', db);
+  dbCircuit.setLogger(app.log);
+  app.decorate('dbStatus', dbCircuit);
 
   // Any successful admin write (settings, captain battle, integrations, news moderation) can change the shared
   // hot responses: drop them before the response goes out, so the admin's next read is already fresh.

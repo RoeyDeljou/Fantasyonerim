@@ -209,7 +209,7 @@ export function NotificationsCard() {
               <Skeleton key={r.key} className="h-10" />
             ))}
           </div>
-        ) : prefs.isError ? (
+        ) : !prefs.data ? (
           <ErrorState error={prefs.error} onRetry={() => prefs.refetch()} />
         ) : (
           <div className="flex flex-col" data-testid="notification-prefs">

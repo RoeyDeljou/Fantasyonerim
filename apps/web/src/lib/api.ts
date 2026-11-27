@@ -119,6 +119,7 @@ import type {
 import { tokenStore } from './tokenStore';
 import { takeEarlyResponse } from './earlyFetch';
 import { cdnUrl } from './cdn';
+import { noteDb } from './outage';
 
 /** `@fant/shared` exports these schemas but not their inferred types. */
 export type AdminAccount = ReturnType<typeof AdminAccountSchema.parse>;
@@ -134,12 +135,62 @@ export type ClientErrorCode = ApiErrorCode | 'network' | 'invalid_response';
 export class ApiRequestError extends Error {
   readonly code: ClientErrorCode;
   readonly status: number;
-  constructor(code: ClientErrorCode, status: number, message: string) {
+  /**
+   * The API itself answered with its JSON error body: it is awake, so a 5xx is a real answer (retried once at most),
+   * not a sleeping host or a proxy page (those keep the long wake-up retries).
+   */
+  readonly answered: boolean;
+  /** `Retry-After` in ms, when the API sent one and CORS lets us read it. */
+  readonly retryAfterMs: number | null;
+  constructor(
+    code: ClientErrorCode,
+    status: number,
+    message: string,
+    answered = false,
+    retryAfterMs: number | null = null,
+  ) {
     super(message);
     this.name = 'ApiRequestError';
     this.code = code;
     this.status = status;
+    this.answered = answered;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+/**
+ * The database is down (e.g. the hosting quota ran out): the API answers DB-backed routes with 503
+ * `upstream_unavailable` "Database temporarily unavailable" — the FPL-backed ones keep working. Never a sign-out.
+ */
+export function isDbDown(e: unknown): boolean {
+  return (
+    isApiError(e, 'upstream_unavailable') && e.status === 503 && e.answered && /database/i.test(e.message)
+  );
+}
+
+/** Routes that only answer when the database does: a success there means it is back. */
+const DB_PATH = /^\/v1\/(me|news|community)\b/;
+
+/** Builds the error for a non-2xx answer (`json` = its parsed body, if any). */
+function errorOf(
+  status: number,
+  statusText: string,
+  json: unknown,
+  retryAfter: string | null,
+): ApiRequestError {
+  const parsed = ApiErrorSchema.safeParse(json);
+  const secs = retryAfter === null ? NaN : Number(retryAfter);
+  const err = parsed.success
+    ? new ApiRequestError(
+        parsed.data.error.code,
+        status,
+        parsed.data.error.message,
+        true,
+        secs >= 0 ? secs * 1000 : null,
+      )
+    : new ApiRequestError(statusToCode(status), status, statusText);
+  if (isDbDown(err)) noteDb(true);
+  return err;
 }
 
 export function isApiError(e: unknown, code?: ClientErrorCode): e is ApiRequestError {
@@ -261,10 +312,8 @@ export async function request<T>(
   }
 
   if (!res.ok) {
-    const parsed = ApiErrorSchema.safeParse(json);
-    const err = parsed.success
-      ? new ApiRequestError(parsed.data.error.code, res.status, parsed.data.error.message)
-      : new ApiRequestError(statusToCode(res.status), res.status, res.statusText);
+    const err = errorOf(res.status, res.statusText, json, res.headers.get('retry-after'));
+    // Only a real 401 ends the session — never a 5xx / 503 / network error (the user stays signed in, read-only).
     if (res.status === 401 && token && !opts.credentialCheck) {
       await tokenStore.clear();
       unauthorizedHandler?.();
@@ -272,6 +321,7 @@ export async function request<T>(
     throw err;
   }
 
+  if (DB_PATH.test(path)) noteDb(false);
   try {
     return parser.parse(json);
   } catch (e) {
@@ -537,15 +587,11 @@ export function uploadFile<T>(
             json = undefined;
           }
           if (xhr.status < 200 || xhr.status >= 300) {
-            const parsed = ApiErrorSchema.safeParse(json);
             if (xhr.status === 401 && token) {
               void tokenStore.clear().then(() => unauthorizedHandler?.());
             }
-            reject(
-              parsed.success
-                ? new ApiRequestError(parsed.data.error.code, xhr.status, parsed.data.error.message)
-                : new ApiRequestError(statusToCode(xhr.status), xhr.status, xhr.statusText),
-            );
+            // No Retry-After here: reading a header CORS doesn't expose makes XHR log an error.
+            reject(errorOf(xhr.status, xhr.statusText, json, null));
             return;
           }
           try {

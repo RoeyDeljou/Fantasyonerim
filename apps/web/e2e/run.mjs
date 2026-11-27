@@ -17,7 +17,8 @@
 // journeys; E2E_TABBAR_SHOTS=<dir> saves the dark Hebrew Table screenshots), E2E_ONLY_AVATAR=1 (register, set the
 // league via the API, then only the profile-photo journeys; E2E_AVATAR_SHOTS=<dir> saves their phone screenshots),
 // E2E_ONLY_ALFIE=1 (register, set the league via the API, then only the "Ask Alfie" assistant journeys;
-// E2E_ALFIE_SHOTS=<dir> saves their screenshots). The tab-bar check also runs in Playwright
+// E2E_ALFIE_SHOTS=<dir> saves their screenshots), E2E_ONLY_OUTAGE=1 (register, then only the database-outage journeys;
+// E2E_OUTAGE_SHOTS=<dir> saves their phone screenshots). The tab-bar check also runs in Playwright
 // WebKit when its browser is installed (skipped with a log line otherwise).
 import { spawn, spawnSync } from 'node:child_process';
 import { createECDH, randomBytes } from 'node:crypto';
@@ -747,6 +748,12 @@ async function journeys(browser) {
   if (process.env.E2E_ONLY_AVATAR) {
     await setLeagueViaApi(); // the full run sets it in the admin journey first
     await avatarJourneys(browser, page);
+    await user.close();
+    return;
+  }
+
+  if (process.env.E2E_ONLY_OUTAGE) {
+    await outageJourneys(browser, page);
     await user.close();
     return;
   }
@@ -3292,6 +3299,8 @@ async function journeys(browser) {
       await noHorizontalScroll(page, 'updating indicator');
     },
   );
+
+  await outageJourneys(browser, page);
 
   await step('first visit with a slow API: "waking up the server" after ~4 s, then the content', async () => {
     const token = await page.evaluate(() => globalThis.localStorage.getItem('fant.token'));
@@ -7228,6 +7237,270 @@ async function alfieJourneys(browser, userPage) {
       await ctx.close();
     });
   }
+}
+
+// ---------- database outage ----------
+// The database is down (e.g. the hosting quota ran out): DB-backed routes answer 503 upstream_unavailable
+// "Database temporarily unavailable" while the FPL-backed ones (bootstrap, entries, picks, live, fixtures, the league
+// tables and /v1/config via their fallbacks) keep working. The app must stay useful and never sign anyone out.
+
+/** DB-backed API routes (everything but FPL data, the league tables and the config). */
+const DB_ROUTE =
+  /^\/v1\/(me|news|community|captain-battle|uploads|push|league\/(roundup|season-captains|position|avatars|captain-vote))(\/|$)/;
+const DB_DOWN_BODY = JSON.stringify({
+  error: { code: 'upstream_unavailable', message: 'Database temporarily unavailable' },
+});
+
+/** Makes the DB-backed routes 503 (CORS preflights still reach the real API) and `/health` say `db: down`. */
+async function dbOutage(target, hits = []) {
+  await target.route(
+    (u) => u.origin === API && DB_ROUTE.test(u.pathname),
+    (r) => {
+      if (r.request().method() === 'OPTIONS') return r.fallback();
+      hits.push(`${r.request().method()} ${new URL(r.request().url()).pathname}`);
+      return r.fulfill({
+        status: 503,
+        headers: {
+          'access-control-allow-origin': WEB,
+          'content-type': 'application/json',
+          'cache-control': 'no-store',
+          'retry-after': '30',
+          'access-control-expose-headers': 'retry-after',
+        },
+        body: DB_DOWN_BODY,
+      });
+    },
+  );
+  await target.route(`${API}/health`, (r) =>
+    r.fulfill({
+      status: 200,
+      headers: { 'access-control-allow-origin': '*', 'content-type': 'application/json' },
+      body: JSON.stringify({ ok: true, fpl: 'ok', db: 'down' }),
+    }),
+  );
+  return hits;
+}
+
+/** Like watch(), but the 503s the outage answers on purpose are expected resource loads. */
+function watchOutage(page, tag) {
+  page.on('console', (m) => {
+    if (m.type() !== 'error') return;
+    const text = m.text();
+    if (/Failed to load resource: the server responded with a status of (4\d\d|503)/.test(text)) return;
+    if (/resources\.premierleague\.com|fantasy\.premierleague\.com/.test(m.location().url)) return;
+    if (/does not support the Push API in incognito mode/.test(text)) return;
+    consoleErrors.push(`${tag}: ${text}`);
+  });
+  page.on('pageerror', (e) => consoleErrors.push(`${tag}: ${e.message}`));
+}
+
+async function outageJourneys(browser, userPage) {
+  const token = await userPage.evaluate(() => globalThis.localStorage.getItem('fant.token'));
+  const shots = process.env.E2E_OUTAGE_SHOTS;
+  const shot = async (p, name) => {
+    if (shots) await p.screenshot({ path: path.join(shots, `${name}.png`) });
+  };
+  const ctx = await newContext(browser);
+  await ctx.addInitScript((tok) => {
+    if (!globalThis.sessionStorage.getItem('e2e-init')) {
+      globalThis.localStorage.setItem('fant.token', tok);
+      globalThis.sessionStorage.setItem('e2e-init', '1');
+    }
+  }, token);
+  const p = await ctx.newPage();
+  watchOutage(p, 'outage');
+  const banner = p.getByTestId('outage-banner');
+  const pitch = p.getByTestId('pitch-player');
+
+  await step(
+    'DB outage: a signed-in fan stays signed in after reload and My Team shows the squad',
+    async () => {
+      // Healthy first: News and My Team load and are kept on the device.
+      await p.goto(`${WEB}/news/`);
+      await p.locator('[data-testid=news-card]').first().waitFor();
+      await p.goto(`${WEB}/my-team/`);
+      await pitch.first().waitFor();
+      await p.waitForFunction(() =>
+        (globalThis.localStorage.getItem('fant.queryCache') ?? '').includes('"me"'),
+      );
+      await p.waitForFunction(() => globalThis.localStorage.getItem('fant.last.me') !== null);
+
+      const hits = await dbOutage(p);
+      await p.reload();
+      await pitch.first().waitFor();
+      assert(
+        (await pitch.count()) === 15,
+        `the squad from the FPL endpoints: ${await pitch.count()} players`,
+      );
+      // The /v1/me revalidation (after first paint) gets the 503: the banner comes up, nobody is signed out.
+      await banner.getByText('חלק מהתכונות לא זמינות זמנית. הקבוצה, הטבלה והלייב ממשיכים לעבוד.').waitFor({
+        timeout: 15_000,
+      });
+      await sleep(4_000); // room for any retry
+      const meCalls = hits.filter((h) => h === 'GET /v1/me').length;
+      assert(meCalls >= 1 && meCalls <= 2, `GET /v1/me retried at most once, got ${meCalls}`);
+      assert(p.url().endsWith('/my-team/'), `still on My Team: ${p.url()}`);
+      assert(
+        (await p.evaluate(() => globalThis.localStorage.getItem('fant.token'))) === token,
+        'the token is kept on a 503',
+      );
+      const alerts = await p.locator('main [role=alert]').allInnerTexts();
+      assert(alerts.length === 0, `no error state on My Team: ${JSON.stringify(alerts)}`);
+      await pitch.first().waitFor();
+      assert((await p.getByTestId('waking-notice').count()) === 0, 'no "waking up the server" for an outage');
+      await noHorizontalScroll(p, 'my-team outage banner');
+      // The banner sits in the shell (under the header), above the content — never over the tab bar.
+      const geo = await p.evaluate(() => {
+        const b = document.querySelector('[data-testid=outage-banner]').getBoundingClientRect();
+        const tab = document.querySelector('[data-tab-bar]').getBoundingClientRect();
+        const head = document.querySelector('header').getBoundingClientRect();
+        return { bTop: b.top, bBottom: b.bottom, tabTop: tab.top, headBottom: head.bottom };
+      });
+      assert(
+        geo.bTop >= geo.headBottom - 1 && geo.bBottom < geo.tabTop,
+        `banner placement ${JSON.stringify(geo)}`,
+      );
+      await p.waitForTimeout(400);
+      await shot(p, 'my-team-outage-he');
+      // Profile still opens from the cached account.
+      await p.goto(`${WEB}/profile/`);
+      await p.getByText('E2E Tester').first().waitFor();
+      assert((await p.locator('main [role=alert]').count()) === 0, 'Profile renders from the cached me');
+    },
+  );
+
+  await step('DB outage: News shows the cached items (no endless spinner) under the banner', async () => {
+    await p.goto(`${WEB}/news/`);
+    await p.locator('[data-testid=news-card][data-source=podcast]').first().waitFor();
+    await banner.waitFor({ timeout: 15_000 });
+    await sleep(3_000); // the feed's revalidation fails (503, one retry) — the cached cards stay
+    assert(
+      (await p.locator('[data-testid=news-card][data-source=podcast]').count()) === 3,
+      'the 3 cached episodes stay on screen',
+    );
+    assert((await p.locator('main [aria-busy=true]').count()) === 0, 'no skeleton / spinner left');
+    assert((await p.locator('main [role=alert]').count()) === 0, 'no error state over cached News');
+    await noHorizontalScroll(p, 'news outage banner');
+    await p.waitForTimeout(400);
+    await shot(p, 'news-outage-he');
+  });
+
+  await step('DB outage: posting shows the "temporarily unavailable" toast', async () => {
+    await p.goto(`${WEB}/community/`);
+    await p.getByTestId('composer-open').click();
+    await p.locator('dialog[open] [data-testid=composer]').waitFor();
+    await p.getByLabel('הטקסט של הפוסט').fill('פוסט בזמן תקלה');
+    await p.getByTestId('composer-submit').click();
+    const msg = 'לא זמין זמנית. נחזור בקרוב — נסו שוב מאוחר יותר.';
+    // In the composer (a modal sheet) and as the app-wide toast once it is closed.
+    await p.locator('dialog[open] [role=alert]').getByText(msg, { exact: true }).waitFor();
+    await p.keyboard.press('Escape');
+    await p.locator('dialog[open]').waitFor({ state: 'detached' });
+    await p
+      .locator('body > div [role=alert], [role=alert]')
+      .getByText(msg, { exact: true })
+      .first()
+      .waitFor();
+    await shot(p, 'community-post-outage-he');
+  });
+
+  await step(
+    'DB outage after a deploy (device cache emptied): My Team comes from the last good me',
+    async () => {
+      await p.evaluate(() => globalThis.localStorage.removeItem('fant.queryCache'));
+      await p.goto(`${WEB}/my-team/`);
+      await pitch.first().waitFor({ timeout: 15_000 });
+      assert((await pitch.count()) === 15, 'the squad');
+      assert((await p.locator('main [role=alert]').count()) === 0, 'no error state');
+    },
+  );
+
+  await step(
+    'DB outage on a device with nothing cached: News shows "temporarily unavailable" fast',
+    async () => {
+      const cold = await newContext(browser);
+      await cold.addInitScript((tok) => globalThis.localStorage.setItem('fant.token', tok), token);
+      await dbOutage(cold);
+      const c = await cold.newPage();
+      watchOutage(c, 'outage-cold');
+      const t0 = Date.now();
+      await c.goto(`${WEB}/news/`);
+      await c.locator('main [data-outage]').getByText('לא זמין זמנית').waitFor({ timeout: 10_000 });
+      log(`  outage state after ${Date.now() - t0} ms`);
+      assert((await c.getByTestId('waking-notice').count()) === 0, 'no "waking up" notice');
+      await c.getByTestId('outage-banner').waitFor();
+      assert(c.url().endsWith('/news/'), 'still signed in');
+      await cold.close();
+    },
+  );
+
+  await step('DB outage banner in English / dark (LTR, theme tokens)', async () => {
+    await p.evaluate(() => {
+      globalThis.localStorage.setItem('fant.locale', 'en');
+      globalThis.localStorage.setItem('fant.theme', 'dark');
+    });
+    await p.goto(`${WEB}/my-team/`);
+    await pitch.first().waitFor();
+    await banner
+      .getByText(
+        'Some features are temporarily unavailable. My Team, the table and live scores keep working.',
+      )
+      .waitFor({ timeout: 15_000 });
+    assert((await p.evaluate(() => document.documentElement.dir)) === 'ltr', 'LTR in English');
+    await noHorizontalScroll(p, 'outage banner en');
+    await p.waitForTimeout(400);
+    await shot(p, 'my-team-outage-en-dark');
+    await p.evaluate(() => {
+      globalThis.localStorage.setItem('fant.locale', 'he');
+      globalThis.localStorage.setItem('fant.theme', 'light');
+    });
+  });
+
+  await step('DB outage: the banner is dismissible for the session', async () => {
+    await p.goto(`${WEB}/table/`);
+    await banner.waitFor({ timeout: 15_000 });
+    await banner.getByRole('button', { name: 'סגירת ההודעה' }).click();
+    await banner.waitFor({ state: 'detached' });
+    await p.goto(`${WEB}/news/`);
+    await p.locator('[data-testid=news-card]').first().waitFor();
+    await sleep(3_000);
+    assert((await banner.count()) === 0, 'stays dismissed in this session');
+  });
+
+  await step('the database is back: the banner goes away by itself', async () => {
+    await p.evaluate(() => globalThis.sessionStorage.removeItem('fant.outage.dismissed'));
+    await p.reload();
+    await banner.waitFor({ timeout: 15_000 });
+    await p.unrouteAll({ behavior: 'ignoreErrors' });
+    await p.getByRole('button', { name: 'רענון' }).first().click();
+    await banner.waitFor({ state: 'detached', timeout: 15_000 });
+  });
+
+  await step('a real 401 still signs out', async () => {
+    await p.route(
+      (u) => u.origin === API && u.pathname === '/v1/me',
+      (r) =>
+        r.request().method() === 'OPTIONS'
+          ? r.fallback()
+          : r.fulfill({
+              status: 401,
+              headers: { 'access-control-allow-origin': WEB, 'content-type': 'application/json' },
+              body: JSON.stringify({ error: { code: 'unauthorized', message: 'Session expired' } }),
+            }),
+    );
+    await p.goto(`${WEB}/my-team/`);
+    await p.waitForURL('**/onboarding/', { timeout: 15_000 });
+    assert(
+      (await p.evaluate(() => globalThis.localStorage.getItem('fant.token'))) === null,
+      'the token is cleared on 401',
+    );
+    assert(
+      (await p.evaluate(() => globalThis.localStorage.getItem('fant.last.me'))) === null,
+      'the last good me is forgotten on sign-out',
+    );
+  });
+
+  await ctx.close();
 }
 
 // ---------- main ----------

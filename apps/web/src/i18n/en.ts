@@ -48,6 +48,8 @@ export const en: Messages = {
     internal: 'Server error. Try again in a moment.',
     title: fatal.en.title,
     network: "Can't reach the server. Check your connection and try again.",
+    outageTitle: 'Temporarily unavailable',
+    outage: 'Back soon — try again later.',
     upstream: 'The FPL site is unavailable right now (usually around the deadline). Try again in a moment.',
     rateLimited: 'Too many requests. Wait a moment and try again.',
     generic: fatal.en.generic,

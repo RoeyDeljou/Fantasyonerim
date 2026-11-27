@@ -169,7 +169,7 @@ describe('public misc', () => {
   it('GET /health', async () => {
     const res = await get('/health');
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ ok: true });
+    expect(res.json()).toEqual({ ok: true, db: 'ok' });
   });
 
   it('GET /v1/config with defaults', async () => {

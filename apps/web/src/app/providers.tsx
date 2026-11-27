@@ -3,7 +3,8 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
-import { I18nProvider } from '@/i18n';
+import { useQueryClient } from '@tanstack/react-query';
+import { I18nProvider, useT } from '@/i18n';
 import { ThemeProvider } from '@/lib/theme';
 import { SessionProvider, useSession } from '@/lib/session';
 import { resyncPush, shareWithWorker } from '@/lib/push';
@@ -12,12 +13,14 @@ import { makeQueryClient, qk, useMe } from '@/lib/queries';
 import { usePathname } from 'next/navigation';
 import { lazyWhenOpen } from '@/components/lazy';
 import { scheduleMeRevalidation } from '@/lib/meRevalidate';
-import { isPersistedKey, persistOptions, wirePersistFlush } from '@/lib/persist';
+import { isPersistedKey, persistOptions, seedLastGood, wireLastGood, wirePersistFlush } from '@/lib/persist';
+import { isDbDown } from '@/lib/api';
+import { errorMessage } from '@/components/ui';
 import { wireWarmUp } from '@/lib/warmup';
 import { registerServiceWorker, wireInstallPrompt } from '@/lib/pwa';
 import { onHidden, wireQueryFocus } from '@/lib/resume';
 import { startUpdateWatcher, wireChunkErrorRecovery } from '@/lib/updates';
-import { clearFlash, useFlashMessage } from '@/lib/flash';
+import { clearFlash, flash, useFlashMessage } from '@/lib/flash';
 import { Toast } from '@/components/ui';
 import { UpdateToast } from '@/components/UpdateToast';
 import { SyncStatus } from '@/components/SyncStatus';
@@ -33,9 +36,11 @@ export function Providers({ children }: { children: ReactNode }) {
     registerServiceWorker();
     startUpdateWatcher();
     const offFlush = wirePersistFlush(queryClient, onHidden); // the device copy is current when the app goes away
+    const offLastGood = wireLastGood(queryClient);
     return () => {
       offWarmUp();
       offFlush();
+      offLastGood();
     };
   }, [queryClient]);
 
@@ -48,6 +53,7 @@ export function Providers({ children }: { children: ReactNode }) {
       // Restored data is shown at once but never trusted as fresh: everything that came from the device is
       // revalidated (on mount for inactive queries), whatever its staleTime says.
       onSuccess={() => {
+        seedLastGood(queryClient); // a deploy emptied the cache: the last good `me` / config (DB outage safety)
         // `me` is the exception: revalidated off the critical path (lib/meRevalidate.ts).
         void queryClient.invalidateQueries({
           predicate: (q) =>
@@ -63,6 +69,7 @@ export function Providers({ children }: { children: ReactNode }) {
             <EmailPromptGate />
             {children}
             <FlashToast />
+            <OutageWrites />
             <UpdateToast />
             <SyncStatus />
           </SessionProvider>
@@ -128,4 +135,19 @@ function FlashToast() {
       onDone={clearFlash}
     />
   );
+}
+
+/** A write (post, comment, like, vote, photo, admin save…) while the database is down: one clear toast. */
+function OutageWrites() {
+  const t = useT();
+  const qc = useQueryClient();
+  useEffect(
+    () =>
+      qc.getMutationCache().subscribe((e) => {
+        if (e.type === 'updated' && e.action.type === 'error' && isDbDown(e.action.error))
+          flash(errorMessage(t, e.action.error), 'error');
+      }),
+    [qc, t],
+  );
+  return null;
 }

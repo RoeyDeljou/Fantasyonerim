@@ -74,9 +74,10 @@ export function RoundupView() {
   const onGw = useCallback((gw: Gameweek) => setGwParam(String(gw)), [setGwParam]);
 
   if (config.isPending) return <RoundupSkeleton />;
-  if (config.isError) return <ErrorState error={config.error} onRetry={() => config.refetch()} />;
+  if (config.isError && !config.data)
+    return <ErrorState error={config.error} onRetry={() => config.refetch()} />;
   if (!leagueSet) return <NoLeague />;
-  if (fpl.isError) return <ErrorState error={fpl.error} onRetry={() => fpl.refetch()} />;
+  if (fpl.isError && !fpl.data) return <ErrorState error={fpl.error} onRetry={() => fpl.refetch()} />;
 
   // While another GW loads, the previous roundup is kept as placeholder: show the GW being opened + a skeleton.
   const switching = roundup.isPlaceholderData;

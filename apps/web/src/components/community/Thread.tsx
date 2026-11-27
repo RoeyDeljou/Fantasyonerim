@@ -54,7 +54,7 @@ export function Thread({ postId, onBack }: { postId: PostId; onBack(): void }) {
       {banned && <BannedNotice />}
       {post.isPending ? (
         <PostCardSkeleton />
-      ) : post.isError ? (
+      ) : !post.data ? (
         <ErrorState
           error={post.error}
           onRetry={() => post.refetch()}

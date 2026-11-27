@@ -34,7 +34,17 @@ import type { Clock } from '../context.js';
 import { DEFAULT_CAPTAIN_LABELS, kindFromDb, PERMANENT_KINDS } from '../league/captains.js';
 import { leagueNewEntryIds } from '../league/newEntries.js';
 import { fetchAllPages, LEAGUE_MAX_PAGES } from '../league/pages.js';
-import { derivedSocials, getLatestBattle, getSettings, toPublicConfig } from '../settings.js';
+import { DbUnavailableError, isDbUnavailableError } from '../db/outage.js';
+import {
+  derivedSocials,
+  derivedSocialsFrom,
+  getLatestBattle,
+  readSettings,
+  toPublicConfig,
+  type BattleWithEntries,
+  type Socials,
+} from '../settings.js';
+import type { SettingsFallback } from '../settingsFallback.js';
 import { serialize } from '../validate.js';
 import { HotCache, type HotPolicy, type HotResult } from './hotCache.js';
 
@@ -55,11 +65,17 @@ export const HOT_POLICY = {
   // invalidateCaptainCaches), so the TTL only bounds drift from writes elsewhere. Long TTLs keep app opens off the
   // database (docs/PERFORMANCE.md "Keeping Neon asleep").
   config: { freshMs: 5 * MINUTE, staleMs: 10 * MINUTE },
-  news: { freshMs: 10 * MINUTE, staleMs: 30 * MINUTE },
+  // A page already in memory keeps being served through a database outage (DB outage mode).
+  news: { freshMs: 10 * MINUTE, staleMs: 30 * MINUTE, staleIfErrorMs: 24 * 60 * MINUTE },
   /** Stories also expire by time (24 h after posting): an expired one lingers at most a few minutes. */
   stories: { freshMs: 2 * MINUTE, staleMs: 5 * MINUTE },
   /** League avatars: every avatar change / ban / account deletion drops the key, so this only bounds drift. */
-  avatars: { freshMs: MINUTE, staleMs: 4 * MINUTE },
+  avatars: { freshMs: MINUTE, staleMs: 4 * MINUTE, staleIfErrorMs: 24 * 60 * MINUTE },
+  /**
+   * Config built while the database is down (last-known / env settings): kept briefly, so the real one is back
+   * within seconds of the database (and the CDN only caches it for its own 30 s).
+   */
+  configFallback: { freshMs: 30 * SECOND, staleMs: 0 },
 } as const satisfies Record<string, HotPolicy>;
 
 /** Hot key of GET /v1/league/avatars (routes/avatar.ts builds it). */
@@ -106,6 +122,10 @@ export interface HotDataDeps {
   prisma: PrismaClient;
   fpl: FplService;
   clock: Clock;
+  /** Last-known / env settings while the database is down. Default: memory only, no env fallback. */
+  fallback?: SettingsFallback;
+  /** Whether the DB outage circuit is open (db/outage.ts). */
+  isDbDown?: () => boolean;
 }
 
 interface Captain {
@@ -155,6 +175,8 @@ export class HotData {
   private log: FastifyBaseLogger | null = null;
   private settingsMemo: { at: number; value: Promise<AppSettings> } | null = null;
   private battleMemo: { at: number; value: ReturnType<typeof getLatestBattle> } | null = null;
+  /** The last battle read successfully (undefined = never read): served while the database is down. */
+  private lastBattle: BattleWithEntries | null | undefined = undefined;
   private timer: NodeJS.Timeout | null = null;
   private warming: Promise<string> | null = null;
   private positionIndex: PositionIndex | null = null;
@@ -163,8 +185,11 @@ export class HotData {
   constructor(private readonly deps: HotDataDeps) {
     this.cache = new HotCache({
       now: () => deps.clock.now().getTime(),
-      onError: (key, err) =>
-        this.log?.warn({ err, key }, 'hot cache refresh failed (serving the last good copy)'),
+      onError: (key, err) => {
+        // DB outage mode: the circuit logs the outage once; a refresh refused by it is not news.
+        if (err instanceof DbUnavailableError) return;
+        this.log?.warn({ err, key }, 'hot cache refresh failed (serving the last good copy)');
+      },
     });
   }
 
@@ -174,30 +199,65 @@ export class HotData {
 
   // ---------- settings / config ----------
 
-  /** AppSettings, re-read at most every SETTINGS_TTL_MS (getSettings is an upsert: a write per call). */
+  /**
+   * AppSettings, re-read at most every SETTINGS_TTL_MS (an upsert: a write per call). While the database is
+   * unavailable: the last-known copy / SETTINGS_FALLBACK_JSON (never memoized, so the real row is read again as
+   * soon as the database is back).
+   */
   settings(): Promise<AppSettings> {
     const now = this.deps.clock.now().getTime();
     if (this.settingsMemo === null || now - this.settingsMemo.at >= SETTINGS_TTL_MS) {
-      const value = getSettings(this.deps.prisma);
+      const value = readSettings(this.deps.prisma).then((row) => {
+        this.deps.fallback?.remember(row);
+        return row;
+      });
       this.settingsMemo = { at: now, value };
       value.catch(() => {
         if (this.settingsMemo?.value === value) this.settingsMemo = null;
       });
     }
-    return this.settingsMemo.value;
+    const { fallback } = this.deps;
+    return this.settingsMemo.value.catch((err: unknown) => {
+      if (fallback !== undefined && isDbUnavailableError(err)) return fallback.settings().value;
+      throw err;
+    });
   }
 
-  /** The latest saved captain battle (memo like settings: the live recompute every 10 s never re-reads it). */
-  private latestBattle(): ReturnType<typeof getLatestBattle> {
+  /**
+   * The latest saved captain battle (memo like settings: the live recompute every 10 s never re-reads it). While
+   * the database is unavailable: the last one read in this process; never read → `unknown` decides (null for the
+   * config's `captainBattleEvent`, DbUnavailableError for the battle itself).
+   */
+  private latestBattle(unknown: 'null' | 'throw' = 'throw'): Promise<BattleWithEntries | null> {
     const now = this.deps.clock.now().getTime();
     if (this.battleMemo === null || now - this.battleMemo.at >= SETTINGS_TTL_MS) {
-      const value = getLatestBattle(this.deps.prisma);
+      const value = getLatestBattle(this.deps.prisma).then((battle) => {
+        this.lastBattle = battle;
+        return battle;
+      });
       this.battleMemo = { at: now, value };
       value.catch(() => {
         if (this.battleMemo?.value === value) this.battleMemo = null;
       });
     }
-    return this.battleMemo.value;
+    return this.battleMemo.value.catch((err: unknown) => {
+      if (!isDbUnavailableError(err)) throw err;
+      if (this.lastBattle !== undefined) return this.lastBattle;
+      if (unknown === 'null') return null;
+      throw err;
+    });
+  }
+
+  /** Socials derived from the integration rows; while the database is down the last-known ones (or defaults). */
+  private async socials(): Promise<{ value: Socials; degraded: boolean }> {
+    try {
+      const value = await derivedSocials(this.deps.prisma);
+      this.deps.fallback?.rememberSocials(value);
+      return { value, degraded: false };
+    } catch (err) {
+      if (!isDbUnavailableError(err)) throw err;
+      return { value: this.deps.fallback?.socials() ?? derivedSocialsFrom([]), degraded: true };
+    }
   }
 
   /** The configured league, or null. */
@@ -226,15 +286,41 @@ export class HotData {
     this.cache.invalidate('news:');
   }
 
-  config(): Promise<HotResult<PublicConfig>> {
-    return this.cache.get('config', HOT_POLICY.config, async () => {
-      const [settings, battle, defaults] = await Promise.all([
-        this.settings(),
-        this.latestBattle(),
-        derivedSocials(this.deps.prisma),
-      ]);
-      return { build: () => serialize(PublicConfigSchema, toPublicConfig(settings, battle, defaults)) };
-    });
+  /**
+   * GET /v1/config. While the database is unavailable it is built from the last-known / env settings and kept
+   * only briefly (`config:fallback`), so the real config replaces it within seconds of the database coming back.
+   */
+  async config(): Promise<HotResult<PublicConfig>> {
+    try {
+      return await this.cache.get('config', HOT_POLICY.config, async () => {
+        const built = await this.buildConfig();
+        // Not stored under the long-lived key: served from `config:fallback` below.
+        if (built.degraded) throw new DbUnavailableError();
+        return { build: () => built.value };
+      });
+    } catch (err) {
+      if (!isDbUnavailableError(err)) throw err;
+      return this.cache.get('config:fallback', HOT_POLICY.configFallback, async () => {
+        const built = await this.buildConfig();
+        return { build: () => built.value };
+      });
+    }
+  }
+
+  private async buildConfig(): Promise<{ value: PublicConfig; degraded: boolean }> {
+    const [settings, battle, socials] = await Promise.all([
+      this.settings(),
+      this.latestBattle('null'),
+      this.socials(),
+    ]);
+    // Any of the three answered from the fallback ⇔ the circuit is (still) down.
+    const degraded = socials.degraded || this.dbDown();
+    const value = serialize(PublicConfigSchema, toPublicConfig(settings, battle, socials.value));
+    return { value, degraded };
+  }
+
+  private dbDown(): boolean {
+    return this.deps.isDbDown?.() ?? false;
   }
 
   // ---------- FPL ----------

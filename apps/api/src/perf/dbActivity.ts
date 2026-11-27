@@ -1,5 +1,6 @@
 import type { PrismaClient } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
+import { DbUnavailableError, type DbCircuit } from '../db/outage.js';
 
 /** Neon suspends its compute after ~5 minutes without a query: every query keeps it awake this long. */
 export const DB_AWAKE_AFTER_MS = 5 * 60 * 1000;
@@ -87,16 +88,43 @@ export class DbActivity {
 }
 
 /**
- * The app's PrismaClient with every operation (model calls, raw SQL, transactions' statements) counted. The
- * extended client is a drop-in PrismaClient at runtime; the cast keeps the rest of the code on the plain type.
+ * The app's PrismaClient with every operation (model calls, raw SQL, transactions' statements) counted and, with a
+ * circuit, guarded: while the database is known to be down (db/outage.ts) an operation fails at once with
+ * DbUnavailableError without touching Prisma (and isn't counted). Interactive `$transaction(fn)` calls are guarded
+ * the same way (their connection is taken before the first statement). The extended client is a drop-in
+ * PrismaClient at runtime; the cast keeps the rest of the code on the plain type.
  */
-export function trackPrisma(prisma: PrismaClient, activity: DbActivity): PrismaClient {
-  return prisma.$extends({
+export function trackPrisma(prisma: PrismaClient, activity: DbActivity, circuit?: DbCircuit): PrismaClient {
+  const extended = prisma.$extends({
     query: {
       $allOperations({ args, query }) {
-        activity.record();
-        return query(args);
+        if (circuit === undefined) {
+          activity.record();
+          return query(args);
+        }
+        return circuit.run(() => {
+          activity.record();
+          return query(args);
+        });
       },
     },
   }) as unknown as PrismaClient;
+  if (circuit === undefined) return extended;
+  return new Proxy(extended, {
+    get(target, prop) {
+      const value: unknown = Reflect.get(target, prop);
+      if (prop !== '$transaction' || typeof value !== 'function') return value;
+      // Never the probe itself (its own statements would be refused while it holds the probe): refused while the
+      // database is down, a connection failure opens the circuit.
+      return async (...args: unknown[]): Promise<unknown> => {
+        if (circuit.isDown) throw new DbUnavailableError();
+        try {
+          return await (value as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+        } catch (err) {
+          circuit.failed(err);
+          throw err;
+        }
+      };
+    },
+  });
 }

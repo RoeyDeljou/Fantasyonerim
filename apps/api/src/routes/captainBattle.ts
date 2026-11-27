@@ -10,6 +10,7 @@ import {
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Auth, AuthContext } from '../auth/session.js';
 import type { AppContext } from '../context.js';
+import { isDbUnavailableError } from '../db/outage.js';
 import { CACHE_CONTROL, sendHot } from '../perf/http.js';
 import { captainOf, emptyPlayerLive, sortBattleRows } from '../perf/hotData.js';
 import { serialize } from '../validate.js';
@@ -63,7 +64,11 @@ export function captainBattleRoutes(app: FastifyInstance, ctx: AppContext, auth:
 
   app.get('/v1/captain-battle', async (request, reply) => {
     const shared = await ctx.hot.captainBattle();
-    const viewer = await auth.resolve(request);
+    // DB outage mode: the session can't be read → served as to a guest (the shared board, no "mine" row).
+    const viewer = await auth.resolve(request).catch((err: unknown) => {
+      if (isDbUnavailableError(err)) return null;
+      throw err;
+    });
     const viewerEntry =
       viewer && viewer.user.entryId !== null ? FplEntryIdSchema.parse(viewer.user.entryId) : null;
     if (viewer === null || viewerEntry === null || shared.value.event === null) {

@@ -142,7 +142,8 @@ function Standings() {
 
   const data = standings.data;
   if (config.isPending) return <SkeletonList rows={8} />;
-  if (config.isError) return <ErrorState error={config.error} onRetry={() => config.refetch()} />;
+  if (config.isError && !config.data)
+    return <ErrorState error={config.error} onRetry={() => config.refetch()} />;
   if (!leagueSet) return <NoLeague />;
   if (!data) {
     if (standings.isError) {

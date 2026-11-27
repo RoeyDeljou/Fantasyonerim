@@ -94,8 +94,8 @@ function MyTeamInner() {
       </div>
     );
   }
-  if (me.isError) return <ErrorState error={me.error} onRetry={() => me.refetch()} />;
-  if (fpl.isError || !fpl.index) return <ErrorState error={fpl.error} onRetry={() => fpl.refetch()} />;
+  if (!me.data) return <ErrorState error={me.error} onRetry={() => me.refetch()} />;
+  if (!fpl.index) return <ErrorState error={fpl.error} onRetry={() => fpl.refetch()} />;
 
   const entryId = me.data.entryId;
   if (entryId === null) {
@@ -161,7 +161,7 @@ function TeamView({
     <>
       {picks.isPending ? (
         <TeamHeaderSkeleton />
-      ) : picks.isError ? null : (
+      ) : !picks.data ? null : (
         <TeamHeader
           entry={entry.data}
           picks={picks.data}
@@ -172,6 +172,7 @@ function TeamView({
       <GwSelector value={gw} max={current} chip={picks.data?.activeChip} onChange={onGw} />
       {picks.isPending && <Skeleton className="h-[28rem]" />}
       {picks.isError &&
+        !picks.data &&
         (isApiError(picks.error, 'not_found') ? (
           <EmptyState icon={<ShirtIcon width={32} height={32} />} title={t.myTeam.noData} />
         ) : (

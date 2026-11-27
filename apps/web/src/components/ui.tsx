@@ -4,7 +4,7 @@ import { useEffect, useId, useState } from 'react';
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from 'react';
 import { useI18n, useT } from '@/i18n';
 import type { Messages } from '@/i18n';
-import { isApiError } from '@/lib/api';
+import { isApiError, isDbDown } from '@/lib/api';
 import type { ClientErrorCode } from '@/lib/api';
 import { CheckIcon, CopyIcon, RefreshIcon, WifiOffIcon } from './icons';
 
@@ -258,6 +258,7 @@ export type ErrorOverrides = Partial<Record<ClientErrorCode, string>>;
 /** Localized message for any client/API error code; call sites can override per code for context. */
 export function errorMessage(t: Messages, error: unknown, overrides: ErrorOverrides = {}): string {
   if (!isApiError(error)) return t.errors.generic;
+  if (isDbDown(error)) return `${t.errors.outageTitle}. ${t.errors.outage}`;
   const override = overrides[error.code];
   if (override) return override;
   switch (error.code) {
@@ -299,16 +300,26 @@ export function ErrorState({
 }) {
   const t = useT();
   const offline = isApiError(error, 'network');
+  // Database outage: a calm "temporarily unavailable — back soon", not an alarm.
+  const down = isDbDown(error);
   return (
     <div
-      role="alert"
+      role={down ? 'status' : 'alert'}
+      data-outage={down || undefined}
       className="flex flex-col items-center gap-3 rounded-2xl border border-line bg-surface px-6 py-8 text-center"
     >
-      <div className="flex size-12 items-center justify-center rounded-full bg-live-soft text-live">
+      <div
+        className={cx(
+          'flex size-12 items-center justify-center rounded-full',
+          down ? 'bg-accent text-on-accent' : 'bg-live-soft text-live',
+        )}
+      >
         {offline ? <WifiOffIcon /> : <RefreshIcon />}
       </div>
-      <h2 className="text-base font-bold text-ink">{t.errors.title}</h2>
-      <p className="max-w-xs text-sm text-muted">{errorMessage(t, error, overrides)}</p>
+      <h2 className="text-base font-bold text-ink">{down ? t.errors.outageTitle : t.errors.title}</h2>
+      <p className="max-w-xs text-sm text-muted">
+        {down ? t.errors.outage : errorMessage(t, error, overrides)}
+      </p>
       {onRetry && (
         <Button variant="secondary" onClick={onRetry}>
           <RefreshIcon size={18} />

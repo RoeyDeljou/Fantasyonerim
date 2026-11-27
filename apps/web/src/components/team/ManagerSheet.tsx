@@ -74,7 +74,7 @@ function ManagerTeam({
       </div>
     );
   }
-  if (picks.isError) {
+  if (!picks.data) {
     return isApiError(picks.error, 'not_found') ? (
       <EmptyState title={t.myTeam.noData} />
     ) : (

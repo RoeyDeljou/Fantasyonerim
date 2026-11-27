@@ -390,7 +390,7 @@ describe('Neon may sleep + quiet hours', () => {
     try {
       const before = app.db.snapshot().queries;
       for (let i = 0; i < 5; i += 1) {
-        expect((await get('/health')).json()).toEqual({ ok: true });
+        expect((await get('/health')).json()).toEqual({ ok: true, db: 'ok' });
         clock.advance(61_000);
       }
       await new Promise((r) => setTimeout(r, 50));

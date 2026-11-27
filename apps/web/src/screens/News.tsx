@@ -118,7 +118,7 @@ function Highlighted({ id, isAdmin, onClose }: { id: NewsItem['id']; isAdmin: bo
       </div>
       {item.isPending ? (
         <NewsCardSkeleton />
-      ) : item.isError ? (
+      ) : !item.data ? (
         <ErrorState
           error={item.error}
           onRetry={() => item.refetch()}

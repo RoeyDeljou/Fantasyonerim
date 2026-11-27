@@ -113,7 +113,7 @@ function ProfileInner() {
       </div>
     );
   }
-  if (me.isError) return <ErrorState error={me.error} onRetry={() => me.refetch()} />;
+  if (!me.data) return <ErrorState error={me.error} onRetry={() => me.refetch()} />;
   const user = me.data;
 
   const changeLocale = (l: Locale) => {

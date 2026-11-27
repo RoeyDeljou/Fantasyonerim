@@ -4,6 +4,7 @@ import { clearAvatar, setAvatar } from '../account/avatar.js';
 import type { Auth } from '../auth/session.js';
 import { requireWriter } from '../community/guard.js';
 import type { AppContext } from '../context.js';
+import { isDbUnavailableError } from '../db/outage.js';
 import { notFound } from '../errors.js';
 import { HOT_POLICY, LEAGUE_AVATARS_HOT_KEY } from '../perf/hotData.js';
 import { CACHE_CONTROL, sendHot } from '../perf/http.js';
@@ -34,27 +35,35 @@ export function avatarRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth, 
 
   // Same bytes for everybody (no Vary: authorization), one DB query per minute at most, dropped on every change.
   app.get('/v1/league/avatars', async (request, reply) => {
-    const { body } = await ctx.hot.cache.get(LEAGUE_AVATARS_HOT_KEY, HOT_POLICY.avatars, async () => {
-      const rows = await ctx.prisma.user.findMany({
-        where: { entryId: { not: null }, avatarUrl: { not: null }, bannedAt: null },
-        select: { entryId: true, avatarUrl: true },
-        orderBy: { entryId: 'asc' },
-      });
-      return {
-        build: () =>
-          serialize(
-            LeagueAvatarsSchema,
-            {
-              avatars: rows.flatMap((r) =>
-                r.entryId === null || r.avatarUrl === null
-                  ? []
-                  : [{ entryId: r.entryId, url: ctx.mediaUrl(r.avatarUrl) }],
-              ),
-            },
-            'LeagueAvatars',
-          ),
-      };
-    });
+    let body;
+    try {
+      ({ body } = await ctx.hot.cache.get(LEAGUE_AVATARS_HOT_KEY, HOT_POLICY.avatars, async () => {
+        const rows = await ctx.prisma.user.findMany({
+          where: { entryId: { not: null }, avatarUrl: { not: null }, bannedAt: null },
+          select: { entryId: true, avatarUrl: true },
+          orderBy: { entryId: 'asc' },
+        });
+        return {
+          build: () =>
+            serialize(
+              LeagueAvatarsSchema,
+              {
+                avatars: rows.flatMap((r) =>
+                  r.entryId === null || r.avatarUrl === null
+                    ? []
+                    : [{ entryId: r.entryId, url: ctx.mediaUrl(r.avatarUrl) }],
+                ),
+              },
+              'LeagueAvatars',
+            ),
+        };
+      }));
+    } catch (err) {
+      if (!isDbUnavailableError(err)) throw err;
+      // DB outage mode, nothing in memory: no photos (the table shows initials), never cached anywhere.
+      reply.header('cache-control', 'no-store');
+      return serialize(LeagueAvatarsSchema, { avatars: [] }, 'LeagueAvatars');
+    }
     return sendHot(request, reply, body, CACHE_CONTROL.avatars);
   });
 }

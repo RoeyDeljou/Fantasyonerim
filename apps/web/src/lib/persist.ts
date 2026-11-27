@@ -213,9 +213,24 @@ export function deserialize(raw: string): PersistedClient {
   const client = JSON.parse(raw) as PersistedClient;
   const queries = (client.clientState?.queries ?? []).flatMap((q) => {
     const kind = kindOf(q.queryKey);
-    if (!kind || q.state.status !== 'success') return [];
+    // A query whose last refetch failed (an outage) still holds its last good data: that is what comes back.
+    if (!kind || q.state.data === undefined || q.state.data === null) return [];
     const data = revalidate(kind, q.state.data);
-    return data === null ? [] : [{ ...q, state: { ...q.state, data } }];
+    return data === null
+      ? []
+      : [
+          {
+            ...q,
+            state: {
+              ...q.state,
+              data,
+              status: 'success' as const,
+              error: null,
+              fetchFailureCount: 0,
+              fetchFailureReason: null,
+            },
+          },
+        ];
   });
   return { ...client, clientState: { mutations: [], queries } };
 }
@@ -293,10 +308,50 @@ export const persistOptions: Omit<PersistQueryClientOptions, 'queryClient'> = {
   maxAge: PERSIST_MAX_AGE,
   buster: PERSIST_BUSTER,
   dehydrateOptions: {
-    shouldDehydrateQuery: (q: Query) => q.state.status === 'success' && isPersistedKey(q.queryKey),
+    // Not only `success`: a refetch that failed (DB down) keeps the last good data, which must stay on the device —
+    // otherwise the next start would come up empty (e.g. My Team without its Team ID).
+    shouldDehydrateQuery: (q: Query) => q.state.data !== undefined && isPersistedKey(q.queryKey),
     shouldDehydrateMutation: () => false,
   },
 };
+
+/**
+ * The last good `me` and `config`, kept apart from the query cache: that one is dropped on every deploy (the buster),
+ * and a deploy during a database outage must not leave everyone without their Team ID (My Team) or the league
+ * settings. Written on every successful fetch, put back at start only when the cache has no copy (re-parsed).
+ */
+const LAST_GOOD = { me: MeSchema, config: PublicConfigSchema } as const;
+const lastGoodKey = (k: string) => `fant.last.${k}`;
+
+export function wireLastGood(qc: QueryClient): () => void {
+  return qc.getQueryCache().subscribe((e) => {
+    const [k] = e.query.queryKey;
+    if (
+      e.type === 'updated' &&
+      e.action.type === 'success' &&
+      e.query.queryKey.length === 1 &&
+      (k === 'me' || k === 'config')
+    )
+      try {
+        storage?.setItem(lastGoodKey(k), JSON.stringify(e.action.data));
+      } catch {
+        // full / blocked: the query cache copy still works
+      }
+  });
+}
+
+export function seedLastGood(qc: QueryClient): void {
+  for (const [k, schema] of Object.entries(LAST_GOOD)) {
+    if (qc.getQueryData([k]) !== undefined) continue;
+    try {
+      const r = schema.safeParse(JSON.parse(storage?.getItem(lastGoodKey(k)) ?? 'null'));
+      // Old on purpose (updatedAt 1): stale, so it is revalidated, and never taken as "answered this page load".
+      if (r.success) qc.setQueryData([k], r.data, { updatedAt: 1 });
+    } catch {
+      // unreadable: ignore
+    }
+  }
+}
 
 /** Signed out / account deleted: forget everything that was kept on this device. */
 export function clearPersistedQueries(): void {
@@ -304,6 +359,7 @@ export function clearPersistedQueries(): void {
   pending = null;
   try {
     window.localStorage.removeItem(PERSIST_KEY);
+    window.localStorage.removeItem(lastGoodKey('me'));
   } catch {
     // ignore
   }

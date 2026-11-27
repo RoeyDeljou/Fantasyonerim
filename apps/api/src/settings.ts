@@ -15,11 +15,30 @@ import { z } from 'zod';
 import { EXPECTED_INSTAGRAM_USERNAME, INTEGRATIONS } from './integrations/config.js';
 import { kindFromDb, withPermanentEntries } from './league/captains.js';
 import { effectiveLeagueCode, leagueJoinUrl } from './league/config.js';
+import { isDbUnavailableError } from './db/outage.js';
+import type { SettingsFallback } from './settingsFallback.js';
 
 const SETTINGS_ID = 1;
 
-export async function getSettings(prisma: PrismaClient): Promise<AppSettings> {
+/** The settings row straight from the database (an upsert: the row exists from the first read). */
+export function readSettings(prisma: PrismaClient): Promise<AppSettings> {
   return prisma.appSettings.upsert({ where: { id: SETTINGS_ID }, update: {}, create: { id: SETTINGS_ID } });
+}
+
+/**
+ * The settings row. With a `fallback` (DB outage mode): every successful read refreshes its last-known copy, and
+ * while the database is unavailable the last-known copy (else SETTINGS_FALLBACK_JSON, else defaults) is returned
+ * instead of failing.
+ */
+export async function getSettings(prisma: PrismaClient, fallback?: SettingsFallback): Promise<AppSettings> {
+  try {
+    const settings = await readSettings(prisma);
+    fallback?.remember(settings);
+    return settings;
+  } catch (err) {
+    if (fallback !== undefined && isDbUnavailableError(err)) return fallback.settings().value;
+    throw err;
+  }
 }
 
 export type Socials = AdminSettings['socials'];
@@ -47,6 +66,13 @@ export async function derivedSocials(prisma: PrismaClient): Promise<Socials> {
     where: { id: { in: ['spotify', 'apple', 'instagram'] } },
     select: { id: true, enabled: true, settings: true },
   });
+  return derivedSocialsFrom(rows);
+}
+
+/** derivedSocials from already-read integration rows ([] = every integration's defaults: DB outage mode). */
+export function derivedSocialsFrom(
+  rows: readonly { id: string; enabled: boolean; settings: unknown }[],
+): Socials {
   const read = (id: 'spotify' | 'apple' | 'instagram') => {
     const row = rows.find((r) => r.id === id);
     if (row === undefined) {

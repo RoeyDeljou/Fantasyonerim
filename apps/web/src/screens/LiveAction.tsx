@@ -88,7 +88,7 @@ function LiveActionInner() {
       )}
       {fpl.isPending ? (
         <SkeletonList rows={8} />
-      ) : fpl.isError || !fpl.index ? (
+      ) : !fpl.index ? (
         <ErrorState error={fpl.error} onRetry={() => fpl.refetch()} />
       ) : view === 'table' ? (
         <LiveTable index={fpl.index} interval={interval} />
@@ -140,7 +140,7 @@ function FixturesStrip({ index }: { index: FplIndex }) {
             <Skeleton key={i} className="h-24 w-44 shrink-0" />
           ))}
         </div>
-      ) : fixtures.isError ? (
+      ) : fixtures.isError && !fixtures.data ? (
         <ErrorState error={fixtures.error} onRetry={() => fixtures.refetch()} />
       ) : sorted.length === 0 ? (
         <p className="text-sm text-muted">{t.liveAction.noFixtures}</p>
@@ -272,7 +272,8 @@ function LiveTable({ index, interval }: { index: FplIndex; interval: number }) {
   let body;
   const data = league.data;
   if (config.isPending) body = <SkeletonList rows={8} />;
-  else if (config.isError) body = <ErrorState error={config.error} onRetry={() => config.refetch()} />;
+  else if (config.isError && !config.data)
+    body = <ErrorState error={config.error} onRetry={() => config.refetch()} />;
   else if (!leagueSet) body = <NoLeague />;
   else if (!data) {
     body = !league.isError ? (

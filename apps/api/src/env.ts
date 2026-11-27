@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parseQuietHours } from './perf/keepAlive.js';
+import { parseSettingsFallbackJson } from './settingsFallback.js';
 
 const DEFAULT_DEV_ORIGINS = 'http://localhost:3000,http://127.0.0.1:3000';
 
@@ -61,6 +62,23 @@ export const EnvSchema = z
       }),
     /** Recompute the live league / captain battle / fixtures every 30 s while a fixture is live. */
     PREWARM_ENABLED: z.stringbool().default(true),
+    /**
+     * DB outage mode: the settings served while the database is unreachable and this process has no last-known copy
+     * (in memory or in the temp-dir snapshot). Any subset of the admin settings as JSON, e.g.
+     * {"leagueId":4611,"leagueName":"Fantasyonerim","leagueCode":"KJJGKB"}; the rest uses the defaults.
+     */
+    SETTINGS_FALLBACK_JSON: z
+      .string()
+      .optional()
+      .transform((v, ctx) => {
+        if (v === undefined) return null;
+        try {
+          return parseSettingsFallbackJson(v);
+        } catch (err) {
+          ctx.addIssue({ code: 'custom', message: err instanceof Error ? err.message : 'invalid' });
+          return z.NEVER;
+        }
+      }),
     LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
 
     // ---- Phase 2 ----
