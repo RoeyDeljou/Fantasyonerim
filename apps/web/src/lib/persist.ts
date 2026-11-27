@@ -292,7 +292,10 @@ export const persister: Persister = {
   },
   restoreClient: () => {
     const raw = storage?.getItem(PERSIST_KEY);
-    return raw ? deserialize(raw) : undefined;
+    if (!raw) return undefined;
+    const client = deserialize(raw);
+    carryLastGood(client);
+    return client;
   },
   removeClient: () => {
     lastWritten = null;
@@ -338,6 +341,22 @@ export function wireLastGood(qc: QueryClient): () => void {
         // full / blocked: the query cache copy still works
       }
   });
+}
+
+/**
+ * Read before the buster check throws an older build's cache away: a build that never wrote `fant.last.*` still had
+ * `me` / config in there (already re-parsed by `deserialize`). `me` only while signed in (lib/tokenStore.ts's key).
+ */
+function carryLastGood(client: PersistedClient): void {
+  try {
+    for (const k of Object.keys(LAST_GOOD)) {
+      if (storage?.getItem(lastGoodKey(k)) || (k === 'me' && !storage?.getItem('fant.token'))) continue;
+      const q = client.clientState.queries.find((x) => x.queryKey.length === 1 && x.queryKey[0] === k);
+      if (q) storage?.setItem(lastGoodKey(k), JSON.stringify(q.state.data));
+    }
+  } catch {
+    // never block the restore
+  }
 }
 
 export function seedLastGood(qc: QueryClient): void {

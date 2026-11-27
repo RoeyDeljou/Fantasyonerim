@@ -7416,6 +7416,55 @@ async function outageJourneys(browser, userPage) {
   );
 
   await step(
+    'DB outage on the first start of a new build: me is carried over from the old build cache',
+    async () => {
+      // The previous build only kept `me` in its query cache (another buster, no fant.last.me yet).
+      const me = await (
+        await globalThis.fetch(`${API}/v1/me`, { headers: { authorization: `Bearer ${token}` } })
+      ).json();
+      const oldCache = JSON.stringify({
+        buster: 'an-older-build',
+        timestamp: Date.now() - 60_000,
+        clientState: {
+          mutations: [],
+          queries: [
+            {
+              queryKey: ['me'],
+              queryHash: '["me"]',
+              state: { data: me, status: 'success', dataUpdatedAt: Date.now() - 60_000, fetchStatus: 'idle' },
+            },
+          ],
+        },
+      });
+      const old = await newContext(browser);
+      await old.addInitScript(
+        ([tok, cache]) => {
+          if (globalThis.sessionStorage.getItem('e2e-init')) return;
+          globalThis.sessionStorage.setItem('e2e-init', '1');
+          globalThis.localStorage.setItem('fant.token', tok);
+          globalThis.localStorage.setItem('fant.queryCache', cache);
+        },
+        [token, oldCache],
+      );
+      await dbOutage(old);
+      const o = await old.newPage();
+      watchOutage(o, 'outage-old-build');
+      await o.goto(`${WEB}/my-team/`);
+      await o.getByTestId('pitch-player').first().waitFor({ timeout: 15_000 });
+      assert((await o.getByTestId('pitch-player').count()) === 15, 'the squad');
+      assert(
+        (await o.locator('main [role=alert], main [data-outage]').count()) === 0,
+        'no error / outage state',
+      );
+      assert(
+        (await o.evaluate(() => globalThis.localStorage.getItem('fant.last.me'))) !== null,
+        'the last good me is now kept apart',
+      );
+      await old.close();
+    },
+  );
+
+  await step(
     'DB outage on a device with nothing cached: News shows "temporarily unavailable" fast',
     async () => {
       const cold = await newContext(browser);
@@ -7475,6 +7524,29 @@ async function outageJourneys(browser, userPage) {
     await p.getByRole('button', { name: 'רענון' }).first().click();
     await banner.waitFor({ state: 'detached', timeout: 15_000 });
   });
+
+  await step(
+    'the database is back: what failed meanwhile reloads by itself (no "try again" tap)',
+    async () => {
+      await dbOutage(p);
+      await p.goto(`${WEB}/community/`);
+      await p.locator('main [data-outage]').waitFor({ timeout: 15_000 });
+      await banner.waitFor({ timeout: 15_000 });
+      // Back: the banner's /health poll (every 60 s) sees `db: ok`, hides it, and the Community feed reloads.
+      await p.unrouteAll({ behavior: 'ignoreErrors' });
+      await p.route(`${API}/health`, (r) =>
+        r.fulfill({
+          status: 200,
+          headers: { 'access-control-allow-origin': '*', 'content-type': 'application/json' },
+          body: JSON.stringify({ ok: true, fpl: 'ok', db: 'ok' }),
+        }),
+      );
+      await banner.waitFor({ state: 'detached', timeout: 80_000 });
+      await p.locator('main [data-outage]').waitFor({ state: 'detached', timeout: 15_000 });
+      await p.getByTestId('composer-open').waitFor();
+      await p.unrouteAll({ behavior: 'ignoreErrors' });
+    },
+  );
 
   await step('a real 401 still signs out', async () => {
     await p.route(

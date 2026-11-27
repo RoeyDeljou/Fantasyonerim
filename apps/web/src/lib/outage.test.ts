@@ -236,5 +236,28 @@ describe('the last good copy survives an outage', () => {
     const c = new QueryClient();
     persist.seedLastGood(c);
     expect(c.getQueryData(['me'])).toBeUndefined();
+
+    // First start of this build on a device the previous build wrote (no fant.last.* yet, another buster): `me` and
+    // config are carried over from its cache before the buster check discards it — `me` only with a token.
+    const oldCache = JSON.stringify({
+      buster: 'old-build',
+      timestamp: 1,
+      clientState: {
+        mutations: [],
+        queries: [
+          { queryKey: ['me'], queryHash: '["me"]', state: { data: ME, status: 'success', dataUpdatedAt: 5 } },
+        ],
+      },
+    });
+    store.clear();
+    store.set('fant.queryCache', oldCache);
+    await persist.persister.restoreClient();
+    expect(store.has('fant.last.me')).toBe(false); // signed out: never resurrected
+    store.set('fant.token', 'tok');
+    await persist.persister.restoreClient();
+    expect(JSON.parse(store.get('fant.last.me') ?? 'null')).toEqual(ME);
+    store.set('fant.queryCache', '{not json');
+    expect(() => persist.persister.restoreClient()).toThrow(); // as before: the provider drops a broken cache
+    expect(JSON.parse(store.get('fant.last.me') ?? 'null')).toEqual(ME);
   });
 });

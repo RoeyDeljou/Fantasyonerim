@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useSection } from '@/i18n/section';
 import { outage } from '@/i18n/sections/outage';
 import { checkDbHealth } from '@/lib/health';
@@ -26,6 +27,14 @@ function wasDismissed(): boolean {
 export function OutageBanner({ open }: { open: boolean }) {
   const s = useSection(outage);
   const [dismissed, setDismissed] = useState(wasDismissed);
+
+  // The database is back: what failed meanwhile (news, community, captain battle, me…) reloads by itself.
+  const qc = useQueryClient();
+  const wasOpen = useRef(open);
+  useEffect(() => {
+    if (wasOpen.current && !open) void qc.invalidateQueries({ predicate: (q) => q.state.status === 'error' });
+    wasOpen.current = open;
+  }, [open, qc]);
 
   useEffect(() => {
     if (!open) return;
