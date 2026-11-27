@@ -234,6 +234,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     origin: origins.includes('*') ? true : origins,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Authorization', 'Content-Type'],
+    // The web app reads Retry-After on 503 `upstream_unavailable` (DB outage) to avoid retrying too soon.
+    exposedHeaders: ['Retry-After'],
     maxAge: 86_400,
   });
 

@@ -34,7 +34,7 @@
 
 `apps/api/src/db/outage.ts`. Connection-level failures (Prisma `P1001`, `P1002`, `P1008`, `P1017`, "Can't
 reach database server", Neon's "compute time quota" / "endpoint is disabled") are classified as _database
-unavailable_; query errors (unique violations, missing rows) are not.
+unavailable_; query errors (unique violations, missing rows) and pool timeouts under load (`P2024`) are not.
 
 - **Circuit breaker.** One such failure opens an in-memory circuit for 60 s. While open, every Prisma call (model
   calls, raw SQL, `$transaction`) fails at once with `DbUnavailableError` — no connection attempt, not counted as a
