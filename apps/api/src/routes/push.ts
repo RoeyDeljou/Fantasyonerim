@@ -88,12 +88,18 @@ export function pushRoutes(
     const { user } = await auth.requireUser(request);
     const body = parseInput(WebPushSubscriptionBodySchema, request.body);
     // Upsert by endpoint: a browser re-subscribing (or another account on the same device) re-binds it.
+    const before = await prisma.pushSubscription.findUnique({
+      where: { endpoint: body.endpoint },
+      select: { userId: true },
+    });
     await prisma.pushSubscription.upsert({
       where: { endpoint: body.endpoint },
       update: { userId: user.id, p256dh: body.keys.p256dh, auth: body.keys.auth, failureCount: 0 },
       create: { endpoint: body.endpoint, userId: user.id, p256dh: body.keys.p256dh, auth: body.keys.auth },
     });
-    ctx.audience.changed();
+    // The audience is "who has a device": the client's periodic re-sync of an unchanged subscription (same
+    // endpoint, same user) doesn't change it, so it must not force live alerts to re-read their recipient list.
+    if (before === null || before.userId !== user.id) ctx.audience.changed();
     return reply.code(204).send();
   });
 
@@ -142,12 +148,14 @@ export function pushRoutes(
       ...(sent(request.body, 'league') ? { league: body.league } : {}),
       ...(sent(request.body, 'captain') ? { captain: body.captain } : {}),
     };
+    const before = await prisma.notificationPrefs.findUnique({ where: { userId: user.id } });
     const saved = await prisma.notificationPrefs.upsert({
       where: { userId: user.id },
       update,
       create: { userId: user.id, ...update },
     });
-    ctx.audience.changed();
+    // No row behaves as all-on; only an effective change of a pref changes who gets what.
+    if (PREF_KEYS.some((k) => (before?.[k] ?? true) !== saved[k])) ctx.audience.changed();
     return serialize(NotificationPrefsSchema, {
       news: saved.news,
       fpl: saved.fpl,
@@ -158,6 +166,8 @@ export function pushRoutes(
     });
   });
 }
+
+const PREF_KEYS = ['news', 'fpl', 'live', 'community', 'league', 'captain'] as const;
 
 /** Whether a (schema-validated) JSON body carried `key` explicitly. */
 function sent(body: unknown, key: string): boolean {

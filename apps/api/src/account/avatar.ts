@@ -8,8 +8,9 @@ type AvatarContext = Pick<AppContext, 'prisma' | 'media' | 'clock' | 'hot' | 'fo
 
 /**
  * A new key per upload, so no browser / CDN cache can ever serve the previous photo at the new URL. Under
- * `uploads/` on purpose: those objects get the short uploads cache TTL (1 h browser / 1 day CDN) (media/store.ts mediaCacheControl and the
- * vercel.json `/media/uploads/*` rule), so a removed or moderated photo goes offline within minutes.
+ * `uploads/` on purpose: those objects get the short uploads cache TTL — 1 h browser / 1 day CDN (media/store.ts
+ * mediaCacheControl and the vercel.json `/media/uploads/*` rule). A removed or moderated photo vanishes from API
+ * responses at once; a copy of the old URL can stay cached for up to that TTL.
  */
 export function avatarKeyFor(userId: string): string {
   return `uploads/avatars/${userId}/${randomBytes(12).toString('base64url')}.jpg`;

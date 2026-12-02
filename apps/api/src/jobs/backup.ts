@@ -174,6 +174,11 @@ async function backup(ctx: JobRunContext, state: BackupState): Promise<JobOutcom
   const { keep, remove } = selectRetained([...state.backups, record], day);
   const kept = [...keep];
   for (const old of remove) {
+    // Defence against a hand-edited state: never delete anything outside the backups prefix.
+    if (!old.key.startsWith(BACKUP_PREFIX)) {
+      ctx.log.warn({ key: old.key }, 'db backup: retention skipped a key outside the backups prefix');
+      continue;
+    }
     try {
       await app.media.delete(old.key);
     } catch (err) {

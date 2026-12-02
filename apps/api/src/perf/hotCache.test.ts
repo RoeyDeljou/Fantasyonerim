@@ -99,6 +99,51 @@ describe('HotCache', () => {
     expect(cache.size.entries).toBe(1);
   });
 
+  it('a load in flight when its key is invalidated does not store its stale value', async () => {
+    const { cache } = setup();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    let loads = 0;
+    const slow = async () => {
+      loads += 1;
+      await gate;
+      return { build: () => ({ v: 'stale' }) };
+    };
+    const first = cache.get('season:captains', POLICY, slow);
+    await new Promise((r) => setTimeout(r, 0));
+    cache.invalidate('season:');
+    release();
+    // The request that started the load still gets its result…
+    expect((await first).value).toEqual({ v: 'stale' });
+    // …but it isn't cached: the next read reloads.
+    expect(cache.ageOf('season:captains')).toBeNull();
+    const next = await cache.get('season:captains', POLICY, async () => {
+      loads += 1;
+      return { build: () => ({ v: 'fresh' }) };
+    });
+    expect(next).toMatchObject({ value: { v: 'fresh' }, hit: false });
+    expect(loads).toBe(2);
+    expect((await cache.get('season:captains', POLICY, slow)).value).toEqual({ v: 'fresh' });
+  });
+
+  it('a read after invalidation does not join the superseded in-flight load', async () => {
+    const { cache } = setup();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    const old = cache.get('k', POLICY, async () => {
+      await gate;
+      return { build: () => 'old' };
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    cache.invalidate('k');
+    const fresh = await cache.get('k', POLICY, async () => ({ build: () => 'new' }));
+    expect(fresh.value).toBe('new');
+    release();
+    await old;
+    // The old load finishing late must not overwrite the newer value.
+    expect(cache.peek('k')).toBe('new');
+  });
+
   it('is bounded by bytes', async () => {
     const cache = new HotCache({ now: () => 0, maxBytes: 10_000 });
     for (let i = 0; i < 10; i += 1) {

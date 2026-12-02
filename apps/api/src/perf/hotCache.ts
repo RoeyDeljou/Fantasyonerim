@@ -113,7 +113,12 @@ export interface HotResult<T> {
  */
 export class HotCache {
   private readonly entries = new Map<string, Entry<unknown>>();
-  private readonly inflight = new Map<string, Promise<Entry<unknown>>>();
+  /**
+   * In-flight loads with their generation flag: `invalidate` marks a load under its prefix as superseded, and a
+   * superseded load doesn't store its result (it read pre-invalidation data, which could otherwise stick for a
+   * whole TTL — hours for the 6 h keys).
+   */
+  private readonly inflight = new Map<string, { promise: Promise<Entry<unknown>>; superseded: boolean }>();
   private readonly now: () => number;
   private readonly maxEntries: number;
   private readonly maxBytes: number;
@@ -168,6 +173,12 @@ export class HotCache {
     for (const key of [...this.entries.keys()]) {
       if (key.startsWith(prefix)) this.drop(key);
     }
+    // In-flight loads under the prefix are now stale: they must not store, and the next read must not join them.
+    for (const [key, load] of [...this.inflight]) {
+      if (!key.startsWith(prefix)) continue;
+      load.superseded = true;
+      this.inflight.delete(key);
+    }
   }
 
   get size(): { entries: number; bytes: number } {
@@ -176,28 +187,35 @@ export class HotCache {
 
   private refresh<T>(key: string, load: () => Promise<HotLoad<T>>, previous: Entry<T> | undefined) {
     const pending = this.inflight.get(key);
-    if (pending !== undefined) return pending as Promise<Entry<T>>;
+    if (pending !== undefined) return pending.promise as Promise<Entry<T>>;
+    const flight: { promise: Promise<Entry<unknown>>; superseded: boolean } = {
+      promise: Promise.resolve(undefined as never),
+      superseded: false,
+    };
     const promise = (async (): Promise<Entry<T>> => {
       try {
         const loaded = await load();
-        const current = (this.entries.get(key) as Entry<T> | undefined) ?? previous;
-        if (current !== undefined && loaded.source !== undefined && loaded.source === current.source) {
-          const kept: Entry<T> = { ...current, storedAt: this.now() };
-          this.store(key, kept);
+        if (flight.superseded) previous = undefined; // invalidated: don't reuse the dropped entry
+        const latest = (this.entries.get(key) as Entry<T> | undefined) ?? previous;
+        if (latest !== undefined && loaded.source !== undefined && loaded.source === latest.source) {
+          const kept: Entry<T> = { ...latest, storedAt: this.now() };
+          if (!flight.superseded) this.store(key, kept);
           return kept;
         }
         const value = await loaded.build();
         let body = HotBody.of(value);
         // Same bytes as before (a live table that didn't move): keep the old body and its compressed copies.
-        if (current !== undefined && current.body.etag === body.etag) body = current.body;
+        if (latest !== undefined && latest.body.etag === body.etag) body = latest.body;
         const entry: Entry<T> = { source: loaded.source, value, body, storedAt: this.now() };
-        this.store(key, entry);
+        // Invalidated while loading: the caller that started it still gets its result, but it isn't stored.
+        if (!flight.superseded) this.store(key, entry);
         return entry;
       } finally {
-        this.inflight.delete(key);
+        if (this.inflight.get(key) === flight) this.inflight.delete(key);
       }
     })();
-    this.inflight.set(key, promise as Promise<Entry<unknown>>);
+    flight.promise = promise as Promise<Entry<unknown>>;
+    this.inflight.set(key, flight);
     return promise;
   }
 

@@ -1,6 +1,7 @@
 import { BootstrapSchema, NewsItemSchema, NewsPageSchema, NotificationPrefsSchema } from '@fant/shared';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PushAudience } from '../src/push/audience.js';
 import { formatOffset } from '../src/push/copy.js';
 import { FakePushProvider, fakeIntegrations, subscribe } from './fakes.js';
 import { makeBootstrap, makePicks, type FakeFplService } from './fakeFpl.js';
@@ -159,6 +160,41 @@ describe('push subscriptions, devices and prefs', () => {
     });
     expect(res.statusCode).toBe(204);
     expect(await prisma.pushSubscription.count()).toBe(0);
+  });
+
+  it('bumps the push audience only when a subscription or pref really changes', async () => {
+    const changed = vi.spyOn(PushAudience.prototype, 'changed');
+    try {
+      const a = await registerUser(app, fpl, 1);
+      const b = await registerUser(app, fpl, 2);
+      changed.mockClear();
+      await subscribe(app, a.token, 'https://push.test/one'); // created
+      expect(changed).toHaveBeenCalledTimes(1);
+      await subscribe(app, a.token, 'https://push.test/one'); // periodic re-sync, unchanged
+      await subscribe(app, a.token, 'https://push.test/one');
+      expect(changed).toHaveBeenCalledTimes(1);
+      await subscribe(app, b.token, 'https://push.test/one'); // re-bound to another user
+      expect(changed).toHaveBeenCalledTimes(2);
+
+      const prefs = { news: true, fpl: true, live: true, community: true, league: true, captain: true };
+      const put = (payload: object) =>
+        app.inject({ method: 'PUT', url: '/v1/me/notification-prefs', headers: bearer(b.token), payload });
+      expect((await put(prefs)).statusCode).toBe(200); // no row yet = all on: no effective change
+      expect(changed).toHaveBeenCalledTimes(2);
+      await put({ ...prefs, captain: false });
+      expect(changed).toHaveBeenCalledTimes(3);
+      await put({ ...prefs, captain: false });
+      expect(changed).toHaveBeenCalledTimes(3);
+      await app.inject({
+        method: 'DELETE',
+        url: '/v1/push/subscriptions',
+        headers: bearer(b.token),
+        payload: { endpoint: 'https://push.test/one' },
+      });
+      expect(changed).toHaveBeenCalledTimes(4);
+    } finally {
+      changed.mockRestore();
+    }
   });
 
   it('stores native push devices (no sender yet)', async () => {
