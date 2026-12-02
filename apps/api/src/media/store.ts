@@ -32,21 +32,26 @@ export function contentTypeForKey(key: string): string {
 
 /** Shared-cache (CDN) TTL of immutable media: Instagram/X copies, Spotify episode thumbnails. */
 export const MEDIA_CDN_TTL_SEC = 30 * 24 * 60 * 60;
-/** Browser and CDN TTL of community uploads: how long a deleted/removed photo can still be served. */
-export const UPLOAD_CACHE_TTL_SEC = 300;
+/**
+ * Community uploads and profile photos: browser TTL 1 hour, CDN TTL 1 day. Every upload gets a new unique key and a
+ * removed photo disappears from API responses at once, so these only bound how long a direct URL keeps working; a
+ * longer CDN TTL keeps repeat fetches off the B2 free tier (~2,500 downloads/day).
+ */
+export const UPLOAD_BROWSER_TTL_SEC = 60 * 60;
+export const UPLOAD_CDN_TTL_SEC = 24 * 60 * 60;
 
 /**
  * Stored on each object at upload (the bucket returns it on every read). Instagram/X copies and Spotify thumbnails
  * never change → a year in browsers, `s-maxage` 30 days in the CDN in front of the bucket (vercel.json /media/*).
- * Community uploads and profile photos (`uploads/avatars/…`) can be taken down (deleted post, moderation) → 5 minutes everywhere, so a removed photo
- * disappears from browsers and the CDN within minutes. vercel.json sets the same TTLs for objects stored before
+ * Community uploads and profile photos (`uploads/avatars/…`) can be taken down (deleted post, moderation) → 1 hour in
+ * browsers and 1 day in the CDN; a removed photo is dropped from API responses immediately. vercel.json sets the same TTLs for objects stored before
  * `s-maxage` was added; keep the two in sync.
  */
 export function mediaCacheControl(key: string): string {
   // Encrypted database backups (jobs/backup.ts): never cached by a browser or a CDN.
   if (key.startsWith('backups/')) return 'private, no-store, max-age=0';
   return key.startsWith('uploads/')
-    ? `public, max-age=${UPLOAD_CACHE_TTL_SEC}, s-maxage=${UPLOAD_CACHE_TTL_SEC}`
+    ? `public, max-age=${UPLOAD_BROWSER_TTL_SEC}, s-maxage=${UPLOAD_CDN_TTL_SEC}`
     : `public, max-age=31536000, s-maxage=${MEDIA_CDN_TTL_SEC}, immutable`;
 }
 

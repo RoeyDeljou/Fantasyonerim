@@ -95,10 +95,14 @@ Vercel CDN instead, and B2 is hit roughly once per object per Vercel region:
     `x-vercel-enable-rewrite-caching` opt-in on `/media/*`, which also covers objects uploaded before `s-maxage`
     was added.
 - **TTLs.** Instagram/X copies and Spotify episode thumbnails (`instagram/…`, `spotify/<guid>/thumbnail.*`) never
-  change: 30 days in the CDN, a year in browsers. Community photos (`uploads/…`) get **5 minutes** in the CDN and in
-  browsers. A deleted or moderated post's photo is removed from B2 immediately (purge job), and then disappears from
-  the CDN and browsers within about 5 minutes (10 at the very worst, CDN + browser). Don't raise the `uploads/` TTL: it is the takedown delay. The values
+  change: 30 days in the CDN, a year in browsers. Community photos and avatars (`uploads/…`) get **1 day** in the CDN and
+  **1 hour** in browsers. Every upload has a new unique key and a deleted or moderated post/photo disappears from API
+  responses (and from B2, via the purge job) immediately, so a short TTL only costs repeated B2 downloads (free tier
+  ~2,500/day); a removed photo stays reachable by its direct URL for at most a day (+1 h in a browser). The values
   live in `mediaCacheControl()` and in `vercel.json`, so change both together.
+- **Backups are not public through the site.** The API's encrypted database backups live in the same bucket under
+  `backups/`. `vercel.json` rewrites `/media/backups/:path*` to `/404.html` _before_ the `/media/:path*` proxy
+  (first match wins), so the site only ever serves the not-found page for them.
 - **Check it works** after a deploy: `curl -sI https://fantasyonerim.vercel.app/media/<some key>` twice. The second
   response should say `x-vercel-cache: HIT` (an `Age` header growing). `MISS` every time means the CDN isn't caching:
   check the bucket is Public and the headers above are deployed.

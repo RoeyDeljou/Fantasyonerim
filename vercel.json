@@ -7,6 +7,10 @@
   "trailingSlash": true,
   "rewrites": [
     {
+      "source": "/media/backups/:path*",
+      "destination": "/404.html"
+    },
+    {
       "source": "/media/:path*",
       "destination": "https://f003.backblazeb2.com/file/fantasyonerim-media/:path*"
     },
@@ -111,11 +115,11 @@
       "headers": [
         {
           "key": "Cache-Control",
-          "value": "public, max-age=300, s-maxage=300"
+          "value": "public, max-age=3600, s-maxage=86400"
         },
         {
           "key": "CDN-Cache-Control",
-          "value": "public, max-age=300"
+          "value": "public, max-age=86400"
         },
         {
           "key": "x-vercel-enable-rewrite-caching",

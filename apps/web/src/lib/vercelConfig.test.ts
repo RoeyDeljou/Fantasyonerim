@@ -83,3 +83,41 @@ describe('vercel.json: nothing blocks the FPL Lad widget', () => {
     expect(named('Cross-Origin-Embedder-Policy').filter((h) => /require-corp/i.test(h.value))).toEqual([]);
   });
 });
+
+/** The B2 media bucket also holds the API's encrypted database backups (`backups/`): never served through our site. */
+describe('vercel.json: /media/backups is blocked', () => {
+  it('rewrites /media/backups/* to the static not-found page, BEFORE the /media proxy (first match wins)', () => {
+    const sources = vercel.rewrites.map((r) => r.source);
+    const block = sources.indexOf('/media/backups/:path*');
+    const proxy = sources.indexOf('/media/:path*');
+    expect(block).toBeGreaterThanOrEqual(0);
+    expect(proxy).toBeGreaterThan(block);
+    // The static export writes the not-found page to out/404.html (trailingSlash also writes out/404/index.html).
+    expect(vercel.rewrites[block]?.destination).toBe('/404.html');
+  });
+  it('only uses source forms Vercel is proven to accept (plain :path* rewrites, the existing header forms)', () => {
+    expect(vercel.rewrites.filter((r) => r.source.startsWith('/media')).map((r) => r.source)).toEqual([
+      '/media/backups/:path*',
+      '/media/:path*',
+    ]);
+    expect(vercel.headers.filter((h) => h.source.startsWith('/media')).map((h) => h.source)).toEqual([
+      '/media/uploads/(.*)',
+      '/media/((?!uploads/).*)',
+    ]);
+  });
+});
+
+/**
+ * Community uploads and avatars get a new unique key per upload, and deleted/moderated content leaves API responses
+ * at once: a short TTL only re-fetches from B2 (free tier ~2,500 downloads/day). A removed photo stays reachable by
+ * its direct URL for at most a day.
+ */
+describe('vercel.json: /media/uploads cache', () => {
+  const rule = vercel.headers.find((h) => h.source === '/media/uploads/(.*)');
+  const header = (k: string) => rule?.headers.find((h) => h.key.toLowerCase() === k.toLowerCase())?.value;
+  it('1 h in browsers, 1 day in the CDN, with rewrite caching on', () => {
+    expect(header('Cache-Control')).toBe('public, max-age=3600, s-maxage=86400');
+    expect(header('CDN-Cache-Control')).toBe('public, max-age=86400');
+    expect(header('x-vercel-enable-rewrite-caching')).toBe('1');
+  });
+});

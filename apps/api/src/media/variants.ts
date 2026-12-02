@@ -7,7 +7,7 @@ import type { MediaStore } from './store.js';
 /**
  * Smaller WebP copies of every re-hosted image, for `srcset` (a phone list view needs 320–640 px, not a
  * 1080–2048 px original). Written next to the original as `<key>.w320.webp` / `<key>.w640.webp`, so the `/media`
- * CDN rules for the original's folder apply unchanged (immutable for platform copies, 5 minutes for `uploads/`).
+ * CDN rules for the original's folder apply unchanged (immutable for platform copies, 1 h browser / 1 day CDN for `uploads/`).
  */
 export const VARIANT_WIDTHS = [320, 640] as const;
 export const VARIANT_QUALITY = 75;

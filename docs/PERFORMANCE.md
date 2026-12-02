@@ -363,7 +363,7 @@ work.
 Every image the API re-hosts gets **WebP copies 320 and 640 px wide** (quality 75, auto-rotated, all metadata
 stripped; widths ≥ the original are skipped, nothing is upscaled). They are stored next to the original as
 `<key>.w320.webp` / `<key>.w640.webp`, so the existing `/media` CDN rules apply unchanged: immutable (30 days CDN /
-1 year browser) for Instagram, YouTube and Spotify copies, 5 minutes for `uploads/` (the takedown delay). The rows
+1 year browser) for Instagram, YouTube and Spotify copies, 1 day CDN / 1 hour browser for `uploads/`. The rows
 keep them (`NewsMedia.variants`, `Upload.variants`, additive migration `20261103090000_image_variants`;
 `NULL` = not generated yet, `[]` = nothing smaller worth making) and the API serves them as `variants` (smallest
 first, through the same public-URL mapping as the original). Videos have none (the contract says so); their
