@@ -19,6 +19,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { ROUNDUP_BUILD_VERSION } from '../src/league/roundup.js';
 import { computeSeasonCaptains, SEASON_CAPTAINS_FROM_EVENT } from '../src/league/seasonCaptains.js';
+import { SEASON_POLICY } from '../src/routes/roundup.js';
 import { makeBootstrap, makeEvents, type FakeFplService } from './fakeFpl.js';
 import {
   bearer,
@@ -373,7 +374,7 @@ describe('GET /v1/league/season-captains', () => {
 
     // Itay's team joins: flagged too.
     await store(2, [{ entryId: itay, name: 'ShawMustGoOn', captain: 2 }], { 2: 13 });
-    clock.advance(60_000 + 120_000 + 1);
+    clock.advance(SEASON_POLICY.freshMs + SEASON_POLICY.staleMs + 1);
     const later = (await season()).body.rows;
     expect(later.find((r) => r.entryId === itay)?.host).toBe('itay');
     expect(later.filter((r) => r.host !== null).map((r) => r.host)).toEqual(
@@ -381,7 +382,7 @@ describe('GET /v1/league/season-captains', () => {
     );
   });
 
-  it('is computed once a minute for everybody, served with an ETag, and refreshed when a roundup is stored', async () => {
+  it('is computed once for everybody, served with an ETag, and refreshed when a roundup is stored', async () => {
     await setLeague(LEAGUE);
     await store(1, [{ entryId: 11, name: 'Alpha', captain: 2 }], { 2: 13 });
     const user = await registerUser(app, fpl, 11);
@@ -390,11 +391,11 @@ describe('GET /v1/league/season-captains', () => {
     expect(asUser.res.headers['cache-control']).toBe('public, max-age=60, stale-while-revalidate=120');
     expect(asUser.body).toEqual(first.body);
 
-    // A new roundup lands in the database: the shared copy is still the 60-second-old one...
+    // A roundup written behind the job's back (the job drops the key when it stores one): the shared copy stays...
     await store(2, [{ entryId: 11, name: 'Alpha', captain: 2 }], { 2: 13 });
     expect((await season()).body.throughEvent).toBe(SEASON_CAPTAINS_FROM_EVENT);
-    // ...until it ages out.
-    clock.advance(60_000 + 120_000 + 1);
+    // ...until it ages out (6 h: the stored roundups only change through the job).
+    clock.advance(SEASON_POLICY.freshMs + SEASON_POLICY.staleMs + 1);
     const later = await season();
     expect(later.body.throughEvent).toBe(SEASON_CAPTAINS_FROM_EVENT + 1);
     expect(brief(later.body.rows)).toEqual([[1, 'Alpha', 52, 2]]);

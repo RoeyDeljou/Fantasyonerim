@@ -29,11 +29,28 @@ import type { HotPolicy } from '../perf/hotCache.js';
 import { parseInput, serialize } from '../validate.js';
 import { cleanQuery, EventQuerySchema } from './query.js';
 
-/** A stored roundup is final; the status of an unbuilt GW is re-read every 30 s. */
+/** The status of an unbuilt GW is re-read every 30 s. */
 const ROUNDUP_POLICY: HotPolicy = { freshMs: 30_000, staleMs: 60_000, staleIfErrorMs: 30 * 60_000 };
+/**
+ * A stored roundup is final: the `gameweek_roundup` job drops its keys when it stores / rebuilds one, so the TTL only
+ * bounds drift (a roundup row is ~50 KB of Neon transfer per read; it used to be re-read every 30–90 s).
+ */
+export const ROUNDUP_READY_POLICY: HotPolicy = {
+  freshMs: 6 * 3_600_000,
+  staleMs: 3_600_000,
+  staleIfErrorMs: 24 * 3_600_000,
+};
 
-/** The season leaderboard is recomputed at most once a minute (and dropped when a roundup is stored). */
-const SEASON_POLICY: HotPolicy = { freshMs: 60_000, staleMs: 120_000, staleIfErrorMs: 30 * 60_000 };
+/**
+ * The season leaderboard reads EVERY stored roundup (~50 KB each, ~2 MB by GW38). It changes only when a roundup is
+ * stored or a captain-battle result is applied, and both drop the key — so it is recomputed after those, otherwise
+ * at most every 6 h (it used to be once a minute while anyone looked at it).
+ */
+export const SEASON_POLICY: HotPolicy = {
+  freshMs: 6 * 3_600_000,
+  staleMs: 3_600_000,
+  staleIfErrorMs: 24 * 3_600_000,
+};
 
 /** The `mine` row's label: the client shows its own i18n text for kind `mine`. */
 export const MINE_LABEL = 'mine';
@@ -66,7 +83,8 @@ function emptyRoundup(event: Gameweek, status: RoundupStatus, events: Gameweek[]
 export function roundupRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth): void {
   async function shared(leagueId: FplLeagueId, event: Gameweek, official: boolean, events: Gameweek[]) {
     const key = `${ROUNDUP_HOT_PREFIX}${leagueId}:${event}:${official ? 'official' : 'pending'}`;
-    return ctx.hot.cache.get(key, ROUNDUP_POLICY, async () => ({
+    const ready = ctx.hot.cache.peek<GameweekRoundup>(key)?.status === 'ready';
+    return ctx.hot.cache.get(key, ready ? ROUNDUP_READY_POLICY : ROUNDUP_POLICY, async () => ({
       build: async () => {
         if (!official) return serialize(GameweekRoundupSchema, emptyRoundup(event, 'pending', events));
         const stored = await readRoundup(ctx.prisma, leagueId, event);
@@ -103,7 +121,12 @@ export function roundupRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth)
       const row = roundup.table.find((r) => r.entryId === entryId);
       let captain: { playerId: number; multiplier: 2 | 3; points: number } | null = null;
       if (row !== undefined && row.captainPlayerId !== null) {
-        const points = await readCaptainPoints(ctx.prisma, leagueId, event);
+        // Final with the stored roundup (dropped with it by the job): one read per GW, not one per signed-in viewer.
+        const { value: points } = await ctx.hot.cache.get(
+          `${ROUNDUP_HOT_PREFIX}${leagueId}:${event}:captain-points`,
+          ROUNDUP_READY_POLICY,
+          async () => ({ build: () => readCaptainPoints(ctx.prisma, leagueId, event) }),
+        );
         captain = {
           playerId: row.captainPlayerId,
           multiplier: row.chip === '3xc' ? 3 : 2,

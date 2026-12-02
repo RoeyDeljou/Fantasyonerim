@@ -122,6 +122,12 @@ export const EnvSchema = z
      * rewritten to it when served. Unset → media is served straight from S3_PUBLIC_BASE_URL.
      */
     MEDIA_PUBLIC_BASE_URL: HttpUrlSchema.optional(),
+    /**
+     * The encrypted database backup to the S3 bucket (jobs/backup.ts, docs/OPERATIONS.md): auto (default: daily
+     * while the export is small, weekly once a daily one would use > ~10 % of Neon's transfer), daily, weekly or
+     * off. Skipped on days nothing changed. Only with MEDIA_STORE=s3 (a local disk is no backup).
+     */
+    DB_BACKUPS: z.enum(['auto', 'daily', 'weekly', 'off']).default('auto'),
   })
   .superRefine((env, ctx) => {
     const origins = parseOrigins(env.CORS_ORIGINS);

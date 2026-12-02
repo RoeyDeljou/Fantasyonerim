@@ -43,6 +43,8 @@ export const UPLOAD_CACHE_TTL_SEC = 300;
  * `s-maxage` was added; keep the two in sync.
  */
 export function mediaCacheControl(key: string): string {
+  // Encrypted database backups (jobs/backup.ts): never cached by a browser or a CDN.
+  if (key.startsWith('backups/')) return 'private, no-store, max-age=0';
   return key.startsWith('uploads/')
     ? `public, max-age=${UPLOAD_CACHE_TTL_SEC}, s-maxage=${UPLOAD_CACHE_TTL_SEC}`
     : `public, max-age=31536000, s-maxage=${MEDIA_CDN_TTL_SEC}, immutable`;

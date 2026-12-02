@@ -111,6 +111,7 @@ export async function startServer({
       keepAlive: { quietHours: env.DB_QUIET_HOURS },
       settingsFallback: env.SETTINGS_FALLBACK_JSON,
       settingsSnapshotFile: settingsSnapshotFileFor(env.DATABASE_URL),
+      backups: env.MEDIA_STORE === 's3' && env.DB_BACKUPS !== 'off' ? { mode: env.DB_BACKUPS } : null,
     },
   });
 

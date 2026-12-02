@@ -246,7 +246,9 @@ changed. Since Nov 2026 the database is touched only when there is real work:
     (a GW summary with failed users retries with backoff: 30 min, 1 h, 2 h … ≤ 12 h);
   - community captain: only within 24 h after a deadline and until that GW's result is final (decided or admins
     pushed) — so it still locks within ~2 minutes after the deadline;
-  - live alerts: only while a fixture is live, plus the final pass;
+  - live alerts: the whole observation runs in the plan (see "Live alerts" below) — the database only when an alert
+    must actually be sent;
+  - db backup: once a day from 04:00 Israel, riding a moment the database is awake anyway (docs/OPERATIONS.md);
   - image back-fill: once a batch finds nothing, it re-checks only while the database is awake anyway.
 - **Bursts, not drips.** "Awake" = a query in the last minute (`perf/dbActivity.ts`). While awake, a job due within a
   minute runs now, housekeeping (`cleanup`, `idleEveryMs`) catches up (hourly while awake, otherwise once a day),
@@ -262,10 +264,34 @@ changed. Since Nov 2026 the database is touched only when there is real work:
 **Measured** (`tests/dbIdle.test.ts`, fake clock, the production schedule: scheduler every 30 s, cron tick and
 `/health` every 5 min, quiet hours 02–07):
 
-| Scenario                                  | Before                                  | After                                     |
-| ----------------------------------------- | --------------------------------------- | ----------------------------------------- |
-| 24 h idle (no users, no upstream changes) | 15,668 queries, ~1,195 awake min (20 h) | ~110 queries, ~15 awake min               |
-| Busy evening: 100 users, 134 opens, 2 h   | 3,322 queries (24.8 / open)             | ~985 queries (7.4 / open), ~125 min awake |
+| Scenario                                                                     | Before                                  | After                                     |
+| ---------------------------------------------------------------------------- | --------------------------------------- | ----------------------------------------- |
+| 24 h idle (no users, no upstream changes)                                    | 15,668 queries, ~1,195 awake min (20 h) | ~110 queries, ~15 awake min               |
+| Busy evening: 100 users, 134 opens, 2 h                                      | 3,322 queries (24.8 / open)             | ~985 queries (7.4 / open), ~125 min awake |
+| Match day: 3 fixtures over 4 h, 4 goals/assists + 2 league moves, 6 h window | 1,502 queries, ~241 awake min           | ~150 queries, ~25 awake min               |
+
+The idle day includes the daily encrypted backup (~35 statements riding an existing burst, no extra awake time).
+
+### Live alerts (Dec 2026)
+
+November's compute ran out on the 27th; the hourly `db activity` lines showed ~17 awake hours on a match Saturday,
+dominated by `live_alerts` (every 2 minutes while a fixture is live, each run reading the recipients, the per-GW
+alert counts and the settings, and writing its lease). Now (`jobs/liveAlerts.ts`):
+
+- the observation (each recipient's effective captain's goals/assists from `getEntryLive`, the live league table)
+  runs in the job's `plan`, from FPL data (FplService's caches) and memory: the previous observation and the
+  recipient list (users with an FPL team + a push device + the captain or league pref, and their live-alert count
+  this GW) live in the job's memory;
+- the recipient list is read once per GW, again after a push-subscription / notification-pref write in this process
+  (`PushAudience`), every 15 min while the database is awake anyway and at least every 6 h;
+- only a run that has an alert to send takes the lease: claims the dedupe keys (NotificationLog
+  insert-on-conflict), sends, refreshes the per-GW counts and persists the observation;
+- after a restart the last persisted observation is the baseline (one read of the recipients): events seen since
+  are re-planned and the dedupe keys drop the ones already sent. A final pass that is >15 min overdue after a
+  restart is skipped.
+
+Awake time is now ~5 minutes per alert-worthy moment (simultaneous events share one burst) plus one recipient read
+when the first fixture kicks off, instead of the whole match window.
 
 In the idle day the remaining bursts are the X fetch (twice a day), the daily cleanup / image back-fill check
 riding along, and the hourly write-back when something else woke the database. During a busy evening the database

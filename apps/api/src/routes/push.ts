@@ -93,6 +93,7 @@ export function pushRoutes(
       update: { userId: user.id, p256dh: body.keys.p256dh, auth: body.keys.auth, failureCount: 0 },
       create: { endpoint: body.endpoint, userId: user.id, p256dh: body.keys.p256dh, auth: body.keys.auth },
     });
+    ctx.audience.changed();
     return reply.code(204).send();
   });
 
@@ -100,6 +101,7 @@ export function pushRoutes(
     const { user } = await auth.requireUser(request);
     const body = parseInput(DeleteWebPushSubscriptionBodySchema, request.body);
     await prisma.pushSubscription.deleteMany({ where: { endpoint: body.endpoint, userId: user.id } });
+    ctx.audience.changed();
     return reply.code(204).send();
   });
 
@@ -145,6 +147,7 @@ export function pushRoutes(
       update,
       create: { userId: user.id, ...update },
     });
+    ctx.audience.changed();
     return serialize(NotificationPrefsSchema, {
       news: saved.news,
       fpl: saved.fpl,

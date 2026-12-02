@@ -152,6 +152,11 @@ export class HotCache {
     }
   }
 
+  /** The stored value of a key (any age), without refreshing it; e.g. to pick a policy for a final value. */
+  peek<T>(key: string): T | undefined {
+    return (this.entries.get(key) as Entry<T> | undefined)?.value;
+  }
+
   /** Age of a key in ms, or null. */
   ageOf(key: string): number | null {
     const e = this.entries.get(key);

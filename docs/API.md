@@ -181,7 +181,8 @@ Schemas: `packages/shared/src/broadcast.ts`.
 | `community_captain` | none (kind `admin`) | `community_captain:<gw>:tied` / `:no_votes` | To every ADMIN user with a push subscription: the Community Captain vote for GW N ended in a tie (names up to 4 tied players) or nobody voted. URL `/admin/?card=vote` |
 
 `live_alerts` runs every 2 minutes while a fixture of the current GW is live (plus one pass after the last one ends);
-its first run of a GW only records a baseline. Pushes: urgency high, TTL 1 h, a unique tag per alert.
+its first run of a GW only records a baseline. Pushes: urgency high, TTL 1 h, a unique tag per alert. Runs where nothing
+alert-worthy happened don't touch the database (docs/PERFORMANCE.md "Live alerts").
 
 ## Gameweek Roundup (סיכום מחזור)
 

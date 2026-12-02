@@ -27,8 +27,8 @@
   batch of FPL requests per run, back-filling older GWs over several runs) and served from Postgres to everybody,
   so a busy Monday never fans out ~500 FPL requests per user. Details in `docs/API.md` ("Gameweek Roundup").
 - **Why a DB outage mode?** The database can disappear for days (Neon suspends a free-plan project once its monthly
-  compute quota is used up; there is no backup to fail over to). The API keeps serving everything that FPL and
-  memory can answer — see "DB outage mode" below.
+  compute quota is used up; the daily encrypted backup — docs/OPERATIONS.md — needs a manual restore). The API keeps
+  serving everything that FPL and memory can answer — see "DB outage mode" below.
 
 ## DB outage mode
 

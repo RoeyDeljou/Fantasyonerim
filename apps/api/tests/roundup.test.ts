@@ -826,6 +826,23 @@ describe('GET /v1/league/roundup', () => {
       expect((await getRoundup('?event=2')).body.captains).toHaveLength(1);
     });
 
+    it('a ready roundup and its captain points are read once, then served from memory', async () => {
+      const { token } = await registerUser(app, fpl, 11);
+      await getRoundup('?event=2');
+      await getRoundup('?event=2', bearer(token));
+      const queries = app.db.snapshot().queries;
+      // Before: re-read every 30–90 s, and the captain points on every signed-in request.
+      for (let i = 0; i < 5; i += 1) {
+        clock.advance(60_000);
+        expect((await getRoundup('?event=2')).body.status).toBe('ready');
+        const mine = (await getRoundup('?event=2', bearer(token))).body.captains.find(
+          (c) => c.kind === 'mine',
+        );
+        expect(mine?.captainPoints).toBe(26);
+      }
+      expect(app.db.snapshot().queries).toBe(queries);
+    });
+
     it('a non-member gets their captain from their picks', async () => {
       const { token } = await registerUser(app, fpl, 50);
       fpl.picks.set('50:2', makePicks(50, 2, 3, 3));

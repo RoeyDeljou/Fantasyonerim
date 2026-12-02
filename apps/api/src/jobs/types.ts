@@ -16,7 +16,8 @@ export type JobName =
   | 'community_captain'
   | 'live_alerts'
   | 'cleanup'
-  | 'image_variants';
+  | 'image_variants'
+  | 'db_backup';
 
 export interface JobRunContext {
   app: AppContext;

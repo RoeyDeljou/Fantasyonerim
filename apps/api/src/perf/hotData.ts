@@ -69,8 +69,11 @@ export const HOT_POLICY = {
   news: { freshMs: 10 * MINUTE, staleMs: 30 * MINUTE, staleIfErrorMs: 24 * 60 * MINUTE },
   /** Stories also expire by time (24 h after posting): an expired one lingers at most a few minutes. */
   stories: { freshMs: 2 * MINUTE, staleMs: 5 * MINUTE },
-  /** League avatars: every avatar change / ban / account deletion drops the key, so this only bounds drift. */
-  avatars: { freshMs: MINUTE, staleMs: 4 * MINUTE, staleIfErrorMs: 24 * 60 * MINUTE },
+  /**
+   * League avatars: every avatar change / ban / account deletion drops the key, so this only bounds drift (it was 1 min:
+   * anyone on the league table kept Neon awake).
+   */
+  avatars: { freshMs: 30 * MINUTE, staleMs: 30 * MINUTE, staleIfErrorMs: 24 * 60 * MINUTE },
   /**
    * Config built while the database is down (last-known / env settings): kept briefly, so the real one is back
    * within seconds of the database (and the CDN only caches it for its own 30 s).

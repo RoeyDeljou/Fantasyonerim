@@ -14,7 +14,14 @@ import {
   result,
   subscribe,
 } from './fakes.js';
-import { makeBootstrap, makeEvents, makeFixture, makePicks, type FakeFplService } from './fakeFpl.js';
+import {
+  makeBootstrap,
+  makeEntryLive,
+  makeEvents,
+  makeFixture,
+  makePicks,
+  type FakeFplService,
+} from './fakeFpl.js';
 import {
   adminToken,
   bearer,
@@ -37,6 +44,11 @@ import {
  * - before (keep-alive SELECT 1 on /health, lease read on every 30 s tick, every due job writing its lease):
  *   24 h idle = 15,668 queries / ~1,195 awake minutes (~20 h); busy evening = 3,322 queries (24.8 per app open).
  * - after: see the asserted bounds below (≈ 110 queries / ~15 awake minutes per idle day; ≈ 7.5 queries per open).
+ * - with the daily encrypted backup on (Dec 2026): the idle day's ~145 queries include one full backup (~35
+ *   statements) that rides the 07:00 burst — still ~15 awake minutes.
+ * - live alerts (Dec 2026), match day of 3 fixtures over 4 h with 4 goals/assists + 2 league moves: before 1,502
+ *   queries / ~241 awake minutes (every 2-min run read the users + dedupe counts and wrote its lease); after
+ *   ~150 queries / ~25 awake minutes (only the runs that send an alert touch the database).
  */
 
 const MINUTE = 60_000;
@@ -94,6 +106,7 @@ let fpl: FakeFplService;
 let clock: TestClock;
 let counting: { prisma: PrismaClient; log: QueryLog };
 let fakes: ReturnType<typeof fakeIntegrations>;
+let push: FakePushProvider;
 
 beforeAll(() => migrateTestDb());
 beforeEach(async () => {
@@ -117,10 +130,10 @@ async function boot(start: string): Promise<void> {
   counting = countingPrisma(() => holder.clock?.now().getTime() ?? 0);
   ({ app, fpl, clock } = await buildTestApp(counting.prisma, {
     integrations: fakes.factories,
-    push: new FakePushProvider(),
+    push: (push = new FakePushProvider()),
     media: new MemoryMediaStore(),
     fetch: fakeMediaFetch(files).fetch,
-    config: { cronSecret: CRON, keepAlive: { quietHours: [2, 7] } },
+    config: { cronSecret: CRON, keepAlive: { quietHours: [2, 7] }, backups: { mode: 'auto' } },
   }));
   holder.clock = clock;
   clock.advance(Date.parse(start) - clock.now().getTime());
@@ -263,5 +276,108 @@ describe('keeping Neon asleep', () => {
     );
     // Before: 24.8 queries per app open.
     expect(busy.queries / opens.length).toBeLessThan(10);
+  }, 600_000);
+
+  it('a match day: 3 fixtures over 4 h with a handful of goals touches the database only around the events', async () => {
+    // Saturday 2026-10-31 (GW12, deadline 10:00Z). Counting starts 12:00Z (14:00 Israel).
+    await boot('2026-10-31T10:30:00.000Z');
+    fpl.bootstrap = { ...makeBootstrap(12, 13), events: makeEvents(12, 11) };
+    const T0 = Date.parse('2026-10-31T12:00:00.000Z');
+    // Captains: 901–906 Salah (1), 907–910 Haaland (2), 911–912 Palmer (3). Live table: 9xx at rank xx − 900.
+    const entries = Array.from({ length: 12 }, (_, i) => 901 + i);
+    const captainOf = (e: number) => (e <= 906 ? 1 : e <= 910 ? 2 : 3);
+    for (const e of entries) {
+      const user = await registerUser(app, fpl, e);
+      await subscribe(app, user.token, `https://push.test/${e}`);
+    }
+    // Minute (from T0) → the match state at that minute.
+    const at = (m: number) => {
+      const fixtureStatus = (from: number, to: number) =>
+        m < from ? ('not_started' as const) : m < to ? ('live' as const) : ('finished_provisional' as const);
+      // A + B 12:30–14:25Z, C 14:30–16:25Z.
+      const fixtures = [
+        { ...makeFixture(201, 12), status: fixtureStatus(30, 145) },
+        { ...makeFixture(202, 12), status: fixtureStatus(30, 145) },
+        { ...makeFixture(203, 12), status: fixtureStatus(150, 265) },
+      ];
+      // Salah scores at 12:50 and 14:00, Haaland assists at 13:35, Palmer scores at 15:00.
+      const goals = new Map([
+        [1, (m >= 50 ? 1 : 0) + (m >= 120 ? 1 : 0)],
+        [3, m >= 180 ? 1 : 0],
+      ]);
+      const assists = new Map([[2, m >= 95 ? 1 : 0]]);
+      // 13:35: 912 jumps from 12th to 4th; 15:00: 911 goes top.
+      const order = [...entries];
+      if (m >= 95) order.splice(3, 0, ...order.splice(order.indexOf(912), 1));
+      if (m >= 180) order.unshift(...order.splice(order.indexOf(911), 1));
+      return { fixtures, goals, assists, order };
+    };
+    const apply = (now: number) => {
+      const state = at(Math.floor((now - T0) / MINUTE));
+      fpl.fixtures = state.fixtures;
+      for (const e of entries) {
+        const playerId = captainOf(e);
+        fpl.entryLive.set(
+          `${e}:12`,
+          makeEntryLive(e, 12, {
+            playerId,
+            goals: state.goals.get(playerId) ?? 0,
+            assists: state.assists.get(playerId) ?? 0,
+          }),
+        );
+      }
+      fpl.liveLeagueByPage = new Map([
+        [
+          1,
+          state.order.map((entryId, i) => ({
+            liveRank: i + 1,
+            officialRank: entries.indexOf(entryId) + 1,
+            entryId,
+            entryName: `Team ${entryId}`,
+            managerName: `Manager ${entryId}`,
+            livePoints: 80 - i,
+            liveTotal: 800 - i,
+            captainPlayerId: captainOf(entryId),
+            effectiveCaptainPlayerId: captainOf(entryId),
+            activeChip: null,
+            playersYetToPlay: 3,
+          })),
+        ],
+      ]);
+    };
+    apply(clock.now().getTime());
+    // Warm-up (first syncs, fingerprints) until T0.
+    await simulate(HOUR, async (now) => apply(now));
+    steadyUpstream();
+    await simulate(T0 - clock.now().getTime(), async (now) => apply(now));
+    push.sent = [];
+
+    counting.log.start();
+    await simulate(6 * HOUR, async (now) => apply(now));
+    const day = counting.log.stop();
+    const times = counting.log.times;
+    const window = (from: number, to: number) =>
+      times.filter((t) => t >= T0 + from * MINUTE && t < T0 + to * MINUTE).length;
+    console.warn(
+      `[db-idle] match day (12:00–18:00Z, 3 fixtures 12:30–16:25Z, 4 goals/assists + 2 league moves): ` +
+        `${day.queries} queries, ~${day.awakeMinutes} awake minutes; quiet live stretch 13:00–13:30Z: ` +
+        `${window(60, 90)} queries`,
+    );
+
+    // Every alert exactly once: Salah g1 + g2 (6 fans each), Haaland a1 (4), Palmer g1 (2), one jump, one first.
+    const tags = push.sent.map((s) => s.payload.tag ?? '');
+    const count = (tag: string) => tags.filter((t) => t === tag).length;
+    expect(count('live-12-cap-1-g1')).toBe(6);
+    expect(count('live-12-cap-1-g2')).toBe(6);
+    expect(count('live-12-cap-2-a1')).toBe(4);
+    expect(count('live-12-cap-3-g1')).toBe(2);
+    expect(count('live-12-jump-1')).toBe(1);
+    expect(count('live-12-first-1')).toBe(1);
+    expect(tags.filter((t) => t.startsWith('live-'))).toHaveLength(20);
+    // Before (every live run read the users, the dedupe counts and the league settings, and wrote its lease):
+    // 1,502 queries / ~241 awake minutes, 171 queries in a quiet half hour. After: ~150 / ~25 (each event ≈ 5 min).
+    expect(window(60, 90)).toBe(0);
+    expect(day.awakeMinutes).toBeLessThanOrEqual(40);
+    expect(day.queries).toBeLessThan(300);
   }, 600_000);
 });

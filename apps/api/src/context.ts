@@ -7,6 +7,7 @@ import type { MediaStore } from './media/store.js';
 import type { DbCircuit } from './db/outage.js';
 import type { DbActivity } from './perf/dbActivity.js';
 import type { HotData } from './perf/hotData.js';
+import type { PushAudience } from './push/audience.js';
 import type { PushProvider } from './push/provider.js';
 import type { PushBatchRecorder } from './push/stats.js';
 import type { SettingsFallback, SettingsFallbackJson } from './settingsFallback.js';
@@ -78,6 +79,12 @@ export interface AppConfig {
   keepAlive?: { quietHours: readonly [number, number] | null };
   /** SETTINGS_FALLBACK_JSON: the settings used while the database is down and no last-known copy exists. */
   settingsFallback?: SettingsFallbackJson | null;
+  /**
+   * The daily encrypted database backup (jobs/backup.ts) to the MediaStore under `backups/`. null/unset = off
+   * (tests, local dev without S3). `auto` = daily while the export is small, weekly once it would use more than
+   * ~10 % of Neon's monthly transfer; `daily` / `weekly` = fixed.
+   */
+  backups?: { mode: 'auto' | 'daily' | 'weekly' } | null;
   /** Where the last-known settings are persisted for DB outage mode (boot: under the OS temp dir); null = off. */
   settingsSnapshotFile?: string | null;
 }
@@ -98,6 +105,8 @@ export interface AppContext {
   push: PushProvider | null;
   /** Recent notification batches (in memory) + one log line per batch. */
   pushStats: PushBatchRecorder;
+  /** Bumped by push subscription / notification-pref writes (in-memory recipient lists re-read on change). */
+  audience: PushAudience;
   media: MediaStore;
   /** Stored media URL → client URL (see media/publicUrl.ts). Every serializer of a media URL uses it. */
   mediaUrl: MediaUrlMapper;

@@ -26,6 +26,7 @@ import type { Job } from './jobs/types.js';
 import { createMediaUrlMapper } from './media/publicUrl.js';
 import { LocalDiskMediaStore, type MediaStore } from './media/store.js';
 import type { PushProvider } from './push/provider.js';
+import { PushAudience } from './push/audience.js';
 import { PushBatchRecorder } from './push/stats.js';
 import { DbActivity, trackPrisma } from './perf/dbActivity.js';
 import { DB_RETRY_AFTER_SECONDS, DbCircuit, DbUnavailableError, isDbUnavailableError } from './db/outage.js';
@@ -147,6 +148,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     fetch: fetchImpl,
     push: deps.push ?? null,
     pushStats: new PushBatchRecorder(),
+    audience: new PushAudience(),
     media:
       deps.media ?? new LocalDiskMediaStore('./.media', deps.config.apiPublicUrl ?? 'http://localhost:4000'),
     mediaUrl: createMediaUrlMapper(deps.config.mediaOriginBaseUrl, deps.config.mediaPublicBaseUrl),

@@ -515,6 +515,7 @@ describe('failures, leases and the cron tick', () => {
       'live_alerts',
       'cleanup',
       'image_variants',
+      'db_backup',
     ]);
     expect(await prisma.newsItem.count({ where: { source: 'instagram_post' } })).toBe(1);
     const rss = await integration('podcast_rss');
@@ -554,7 +555,7 @@ describe('failures, leases and the cron tick', () => {
   it('runs a job only when due; the tick reports what ran', async () => {
     const tick = () =>
       app.inject({ method: 'POST', url: '/internal/jobs/tick', headers: { 'x-cron-secret': CRON } });
-    expect((await tick()).json().ran).toHaveLength(12);
+    expect((await tick()).json().ran).toHaveLength(13);
     expect((await tick()).json().ran).toEqual([]);
     clock.advance(5 * 60_000);
     expect((await tick()).json().ran).toEqual([
@@ -564,6 +565,7 @@ describe('failures, leases and the cron tick', () => {
       'gameweek_roundup',
       'community_captain',
       'live_alerts',
+      'db_backup',
     ]);
   });
 

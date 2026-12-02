@@ -1,5 +1,6 @@
 import type { IntegrationId } from '@fant/shared';
 import { cleanupJob, deadlineRemindersJob, gameweekSummaryJob } from './fpl.js';
+import { dbBackupJob } from './backup.js';
 import { communityCaptainJob } from './communityCaptain.js';
 import { liveAlertsJob } from './liveAlerts.js';
 import { podcastJob } from './podcast.js';
@@ -27,6 +28,8 @@ export const JOBS: readonly Job[] = [
   cleanupJob,
   // Last: smaller image copies for existing media, a few per run, outside matches and quiet hours.
   imageVariantsJob,
+  // Very last: the daily encrypted backup rides on the database bursts of the jobs above (jobs/backup.ts).
+  dbBackupJob,
 ];
 
 /** Which jobs "sync now" runs for an integration. */

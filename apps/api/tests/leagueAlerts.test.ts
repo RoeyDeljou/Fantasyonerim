@@ -475,3 +475,98 @@ describe('live alerts: live league', () => {
     expect(await app.jobs.run('live_alerts', { force: true })).toBe('failed');
   });
 });
+
+describe('live alerts: database-light scheduled runs', () => {
+  /** One scheduled run 2 minutes later (plan first: DB-free unless there is something to send). */
+  const tick = async () => {
+    clock.advance(2 * MIN);
+    push.sent = [];
+    const before = app.db.snapshot().queries;
+    await app.jobs.run('live_alerts');
+    return { sent: push.sent.map((s) => s.payload.tag), queries: app.db.snapshot().queries - before };
+  };
+
+  it('no query between events; an event takes the lease, sends once and persists the state', async () => {
+    await configureLeague();
+    await fan(701);
+    await fan(702);
+    captain(701, { playerId: 1 });
+    captain(702, { playerId: 2 });
+    liveTable({ 701: 10, 702: 11 });
+    expect((await tick()).queries).toBeGreaterThan(0); // the recipient list is read once
+    for (let i = 0; i < 5; i += 1) expect(await tick()).toEqual({ sent: [], queries: 0 });
+
+    captain(701, { playerId: 1, goals: 1 });
+    const goal = await tick();
+    expect(goal.sent).toEqual(['live-9-cap-1-g1']);
+    expect(goal.queries).toBeGreaterThan(0);
+    const lease = await prisma.jobLease.findUnique({ where: { name: 'live_alerts' } });
+    expect(lease?.state).toMatchObject({ live: { gw: 9, players: { '1': { g: 1, a: 0 } } } });
+    expect(await tick()).toEqual({ sent: [], queries: 0 });
+
+    // A league move is observed from memory too.
+    liveTable({ 701: 10, 702: 1 });
+    expect((await tick()).sent).toEqual(['live-9-first-1']);
+    expect(await tick()).toEqual({ sent: [], queries: 0 });
+  });
+
+  it('a fan who subscribes mid-match is picked up on the next run (no other re-read)', async () => {
+    await fan(711);
+    captain(711, { playerId: 1 });
+    await tick();
+    expect(await tick()).toEqual({ sent: [], queries: 0 });
+    await fan(712); // registers + subscribes: the recipient list is re-read on the next run
+    captain(712, { playerId: 1 });
+    expect((await tick()).queries).toBeGreaterThan(0); // re-read (baseline for 712)
+    captain(711, { playerId: 1, goals: 1 });
+    captain(712, { playerId: 1, goals: 1 });
+    expect((await tick()).sent).toEqual(['live-9-cap-1-g1', 'live-9-cap-1-g1']);
+  });
+
+  it('a restart with an older persisted state re-plans past events but the dedupe log sends nothing twice', async () => {
+    await fan(721);
+    captain(721, { playerId: 1 });
+    await tick(); // baseline (memory only)
+    const baseline = await app.jobs
+      .run('live_alerts', { force: true })
+      .then(() => prisma.jobLease.findUnique({ where: { name: 'live_alerts' } }));
+    captain(721, { playerId: 1, goals: 1 });
+    expect((await tick()).sent).toEqual(['live-9-cap-1-g1']);
+    captain(721, { playerId: 1, goals: 1, assists: 1 });
+    expect((await tick()).sent).toEqual(['live-9-cap-1-a1']);
+    // The process dies; the lease row still holds the baseline (e.g. the last state write was lost).
+    await prisma.jobLease.update({
+      where: { name: 'live_alerts' },
+      data: { state: baseline?.state ?? {} },
+    });
+    await app.close();
+    ({ app, clock } = await buildTestApp(prisma, {
+      push,
+      fpl,
+      clock,
+      config: { vapidPublicKey: 'BARW9HWQIO3yv' },
+    }));
+    // g1 + a1 are re-planned against the old baseline; their keys are already logged → nothing is sent.
+    expect((await tick()).sent).toEqual([]);
+    captain(721, { playerId: 1, goals: 2, assists: 1 });
+    expect((await tick()).sent).toEqual(['live-9-cap-1-g2']);
+    expect(await prisma.notificationLog.count({ where: { key: { startsWith: 'live:9:' } } })).toBe(3);
+  });
+
+  it('a restart long after the matches skips the overdue final pass without touching the database', async () => {
+    await fan(731);
+    captain(731, { playerId: 1 });
+    await app.jobs.run('live_alerts', { force: true }); // persisted: live
+    fpl.fixtures = [makeFixture(100, 9, 'finished')];
+    await app.close();
+    clock.advance(3 * HOUR);
+    ({ app, clock } = await buildTestApp(prisma, {
+      push,
+      fpl,
+      clock,
+      config: { vapidPublicKey: 'BARW9HWQIO3yv' },
+    }));
+    await app.jobs.run('live_alerts'); // boot: one read of the lease rows
+    expect(await tick()).toEqual({ sent: [], queries: 0 });
+  });
+});
