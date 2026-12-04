@@ -100,6 +100,8 @@ export async function backfillImageVariants(
       await item.save([]);
     }
   }
+  // Post images got smaller copies: the community feed head is re-read (News pages: runner.ts NEWS_JOBS).
+  if (uploads.length > 0) app.hot.invalidateCommunity();
   return result;
 }
 

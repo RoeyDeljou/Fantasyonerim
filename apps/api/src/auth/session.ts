@@ -2,6 +2,7 @@ import type { Session, User } from '@prisma/client';
 import type { FastifyRequest } from 'fastify';
 import type { AppContext } from '../context.js';
 import { forbidden, unauthorized } from '../errors.js';
+import { DRIFT_TTL_MS } from '../perf/drift.js';
 import { generateSessionToken, hashToken } from './tokens.js';
 
 /** Sliding expiry: every authenticated request pushes expiry to now + 1 year. */
@@ -10,11 +11,14 @@ export const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 export const SESSION_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
 /**
  * A resolved session is reused from memory for this long by GET/HEAD requests (every poll carries the bearer
- * token, and the rate limiter keys on it). Logout, ban, account deletion, profile/role changes evict it at once
- * (`auth.forgetUser`); writes and admin routes always re-read the user from the database. 30 minutes: a fan
- * reopening the app within the evening costs no database read (and doesn't wake Neon).
+ * token, and the rate limiter keys on it). Logout, ban, account deletion, profile/role changes made by this process
+ * evict it at once (`auth.forgetUser`); writes and admin routes always re-read the user from the database. So the
+ * TTL only bounds drift from another process (DriftTtl): 6 h — a phone polling all evening, or reopening the app,
+ * costs no database read and doesn't wake Neon — except for sessions cached right after boot, while a deploy's old
+ * instance may still take a logout: SESSION_BOOT_CACHE_TTL_MS (the drift this cache always accepted).
  */
-export const SESSION_CACHE_TTL_MS = 30 * 60 * 1000;
+export const SESSION_CACHE_TTL_MS = DRIFT_TTL_MS;
+export const SESSION_BOOT_CACHE_TTL_MS = 30 * 60 * 1000;
 export const SESSION_CACHE_MAX = 5000;
 /**
  * First-time read lookups are coalesced: every token asked for within this window (or until the batch is full)
@@ -71,7 +75,7 @@ export function createAuth(ctx: AppContext): Auth {
     const hit = cacheable ? sessions.get(tokenHash) : undefined;
     if (
       hit !== undefined &&
-      nowMs - hit.at < SESSION_CACHE_TTL_MS &&
+      ctx.hot.drift.fresh(hit.at, SESSION_CACHE_TTL_MS, SESSION_BOOT_CACHE_TTL_MS) &&
       hit.value.session.expiresAt.getTime() > nowMs
     ) {
       return hit.value;
@@ -206,7 +210,8 @@ export function createAuth(ctx: AppContext): Auth {
       if (!token) return null;
       const hit = sessions.get(hashToken(token));
       const nowMs = ctx.clock.now().getTime();
-      if (hit === undefined || nowMs - hit.at >= SESSION_CACHE_TTL_MS) return null;
+      if (hit === undefined || !ctx.hot.drift.fresh(hit.at, SESSION_CACHE_TTL_MS, SESSION_BOOT_CACHE_TTL_MS))
+        return null;
       if (hit.value.session.expiresAt.getTime() <= nowMs) return null;
       return hit.value.user.id;
     },

@@ -47,6 +47,8 @@ import {
 } from '../settings.js';
 import type { SettingsFallback } from '../settingsFallback.js';
 import { serialize } from '../validate.js';
+import { CommunityCache } from '../community/cache.js';
+import { DRIFT_TTL_MS, DriftTtl } from './drift.js';
 import { HotCache, type HotPolicy, type HotResult } from './hotCache.js';
 
 const SECOND = 1000;
@@ -66,10 +68,12 @@ export const HOT_POLICY = {
   // invalidateCaptainCaches), so the TTL only bounds drift from writes elsewhere. Long TTLs keep app opens off the
   // database (docs/PERFORMANCE.md "Keeping Neon asleep").
   config: { freshMs: 5 * MINUTE, staleMs: 10 * MINUTE },
-  // A page already in memory keeps being served through a database outage (DB outage mode).
-  news: { freshMs: 10 * MINUTE, staleMs: 30 * MINUTE, staleIfErrorMs: 24 * 60 * MINUTE },
-  /** Stories also expire by time (24 h after posting): an expired one lingers at most a few minutes. */
-  stories: { freshMs: 2 * MINUTE, staleMs: 5 * MINUTE },
+  // News pages / stories: every news write in this process drops them (news jobs, admin routes), so they are kept
+  // for DriftTtl's TTL (`HotData.driftPolicy`: short right after boot, long afterwards) — a News screen left open
+  // polls without waking Neon. A page already in memory keeps being served through a database outage.
+  news: { freshMs: DRIFT_TTL_MS, staleMs: 30 * MINUTE, staleIfErrorMs: 24 * 60 * MINUTE },
+  /** Stories also expire by time (24 h after posting): the route caps freshness at the next expiry. */
+  stories: { freshMs: DRIFT_TTL_MS, staleMs: 0 },
   /**
    * League avatars: every avatar change / ban / account deletion drops the key, so this only bounds drift (it was 1 min:
    * anyone on the league table kept Neon awake).
@@ -81,6 +85,12 @@ export const HOT_POLICY = {
    */
   configFallback: { freshMs: 30 * SECOND, staleMs: 0 },
 } as const satisfies Record<string, HotPolicy>;
+
+/** Freshness of the drift-bounded keys (news, stories) when stored right after boot: the TTLs they had before. */
+export const BOOT_FRESH_MS = {
+  news: 10 * MINUTE,
+  stories: 2 * MINUTE,
+} as const;
 
 /** Hot key of GET /v1/league/avatars (routes/avatar.ts builds it). */
 export const LEAGUE_AVATARS_HOT_KEY = 'avatars:league';
@@ -112,9 +122,12 @@ export const REFRESH_NOW: HotPolicy = { freshMs: 0, staleMs: 0 };
 
 /**
  * The in-memory settings / latest-captain-battle copies are re-read at least this often (admin edits and the
- * community captain job invalidate them at once; the TTL only bounds drift from another process).
+ * community captain job invalidate them at once; the TTL only bounds drift from another process, and is short
+ * right after boot — see DriftTtl).
  */
-export const SETTINGS_TTL_MS = 10 * MINUTE;
+export const SETTINGS_TTL_MS = DRIFT_TTL_MS;
+/** …while a copy read right after boot is re-read after this (the TTL it always had). */
+export const SETTINGS_BOOT_TTL_MS = 10 * MINUTE;
 /** How often the pre-warmer looks for a live fixture. */
 export const PREWARM_INTERVAL_MS = 30 * SECOND;
 /** Picks lookups in flight at once for one standings page (≤ 50 rows; FplService caches each). */
@@ -176,6 +189,10 @@ export function emptyPlayerLive(playerId: number): PlayerLive {
  */
 export class HotData {
   readonly cache: HotCache;
+  /** TTLs of the in-memory copies of DB data that this process's writes keep current (see DriftTtl). */
+  readonly drift: DriftTtl;
+  /** The community feed head, viewers' likes/blocks and the captain vote tally (community/cache.ts). */
+  readonly community: CommunityCache;
   private log: FastifyBaseLogger | null = null;
   private settingsMemo: { at: number; value: Promise<AppSettings> } | null = null;
   private battleMemo: { at: number; value: ReturnType<typeof getLatestBattle> } | null = null;
@@ -187,6 +204,8 @@ export class HotData {
   private newEntries: { leagueId: FplLeagueId; at: number; ids: Promise<ReadonlySet<number>> } | null = null;
 
   constructor(private readonly deps: HotDataDeps) {
+    this.drift = new DriftTtl(deps.clock);
+    this.community = new CommunityCache(deps.prisma, this.drift);
     this.cache = new HotCache({
       now: () => deps.clock.now().getTime(),
       onError: (key, err) => {
@@ -210,7 +229,10 @@ export class HotData {
    */
   settings(): Promise<AppSettings> {
     const now = this.deps.clock.now().getTime();
-    if (this.settingsMemo === null || now - this.settingsMemo.at >= SETTINGS_TTL_MS) {
+    if (
+      this.settingsMemo === null ||
+      !this.drift.fresh(this.settingsMemo.at, SETTINGS_TTL_MS, SETTINGS_BOOT_TTL_MS)
+    ) {
       const value = readSettings(this.deps.prisma).then((row) => {
         this.deps.fallback?.remember(row);
         return row;
@@ -234,7 +256,10 @@ export class HotData {
    */
   private latestBattle(unknown: 'null' | 'throw' = 'throw'): Promise<BattleWithEntries | null> {
     const now = this.deps.clock.now().getTime();
-    if (this.battleMemo === null || now - this.battleMemo.at >= SETTINGS_TTL_MS) {
+    if (
+      this.battleMemo === null ||
+      !this.drift.fresh(this.battleMemo.at, SETTINGS_TTL_MS, SETTINGS_BOOT_TTL_MS)
+    ) {
       const value = getLatestBattle(this.deps.prisma).then((battle) => {
         this.lastBattle = battle;
         return battle;
@@ -288,6 +313,24 @@ export class HotData {
 
   invalidateNews(): void {
     this.cache.invalidate('news:');
+  }
+
+  /** After a write that can change the community feed or the captain vote (community/cache.ts). */
+  invalidateCommunity(): void {
+    this.community.invalidate();
+  }
+
+  /**
+   * `policy` for a hot key whose stored copy is kept current by this process's writes: a copy stored right after
+   * boot (a deploy's old instance may still take a write) is fresh for `bootFreshMs` only (DriftTtl).
+   */
+  driftPolicy(key: string, policy: HotPolicy, bootFreshMs: number): HotPolicy {
+    const age = this.cache.ageOf(key);
+    const now = this.deps.clock.now().getTime();
+    const ttl = this.drift.ttl(age === null ? now : now - age, policy.freshMs, bootFreshMs);
+    return ttl >= policy.freshMs
+      ? policy
+      : { ...policy, freshMs: ttl, staleMs: Math.min(policy.staleMs, ttl) };
   }
 
   /**

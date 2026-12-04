@@ -21,6 +21,7 @@ import { z } from 'zod';
 import { omit } from 'zod/mini';
 import type { Auth } from '../auth/session.js';
 import { blockedIdsOf, hasBlocked } from '../community/blocks.js';
+import type { FeedHead } from '../community/cache.js';
 import { requireWriter } from '../community/guard.js';
 import { purgeDeletedPostImages, softDeleteComment, softDeletePost } from '../community/moderation.js';
 import { COMMENT_INCLUDE, POST_INCLUDE, toComment, toPost, toPosts } from '../community/serialize.js';
@@ -92,6 +93,8 @@ export function communityRoutes(
   limits: CommunityLimits,
 ): void {
   const { prisma } = ctx;
+  const cache = ctx.hot.community;
+  const NONE: ReadonlySet<string> = new Set();
 
   async function viewerId(request: FastifyRequest): Promise<string | null> {
     return (await auth.resolve(request))?.user.id ?? null;
@@ -103,11 +106,42 @@ export function communityRoutes(
     return post;
   }
 
+  /**
+   * The feed's first page for `viewer` from the shared in-memory head (community/cache.ts) + the viewer's cached
+   * blocks and likes: no database query while nothing changed. Null when the viewer blocked so many of the newest
+   * authors that the head can't fill their page (the database path answers).
+   */
+  function pageFromHead(head: FeedHead, blocked: ReadonlySet<string>, limit: number) {
+    const visible = blocked.size === 0 ? head.rows : head.rows.filter((r) => !blocked.has(r.authorId));
+    const complete = head.rows.length < head.take;
+    if (visible.length <= limit && !complete) return null;
+    return { page: visible.slice(0, limit), more: visible.length > limit };
+  }
+
   // ---------- posts ----------
   app.get('/v1/community/posts', async (request) => {
     const query = parseInput(CommunityPageQuerySchema, cleanQuery(request.query));
     const viewer = await viewerId(request);
-    const blocked = await blockedIdsOf(prisma, viewer);
+    const blockedSet = viewer === null ? NONE : await cache.blockedBy(viewer);
+    if (query.cursor === undefined && query.authorId === undefined) {
+      const fromHead = pageFromHead(await cache.head(query.limit), blockedSet, query.limit);
+      if (fromHead !== null) {
+        const { page, more } = fromHead;
+        const liked =
+          viewer === null
+            ? NONE
+            : await cache.likedBy(
+                viewer,
+                page.map((r) => r.id),
+              );
+        const last = page[page.length - 1];
+        return serialize(CommunityPageSchema, {
+          items: page.map((row) => toPost(row, viewer, liked.has(row.id), ctx.mediaUrl)),
+          nextCursor: more && last !== undefined ? encodeCursor(last.createdAt, last.id) : null,
+        });
+      }
+    }
+    const blocked = [...blockedSet];
     const where: Prisma.CommunityPostWhereInput = { deletedAt: null };
     if (query.authorId !== undefined || blocked.length > 0) {
       where.authorId = {
@@ -206,6 +240,7 @@ export function communityRoutes(
       }
       return (await tx.communityPost.findUniqueOrThrow({ where: { id } })).likeCount;
     });
+    cache.forgetViewer(user.id);
     return serialize(LikeResultSchema, { likeCount, likedByMe: true });
   });
 
@@ -223,6 +258,7 @@ export function communityRoutes(
       }
       return (await tx.communityPost.findUniqueOrThrow({ where: { id } })).likeCount;
     });
+    cache.forgetViewer(user.id);
     return serialize(LikeResultSchema, { likeCount, likedByMe: false });
   });
 

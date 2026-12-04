@@ -49,6 +49,10 @@ import {
  * - live alerts (Dec 2026), match day of 3 fixtures over 4 h with 4 goals/assists + 2 league moves: before 1,502
  *   queries / ~241 awake minutes (every 2-min run read the users + dedupe counts and wrote its lease); after
  *   ~150 queries / ~25 awake minutes (only the runs that send an alert touch the database).
+ * - polls from open screens (Dec 2026, DriftTtl + community/cache.ts): 10 users with the app open for 1 h (Community
+ *   head every 2 min, News every 5, stories / vote / captain battle every 10), nothing new: before 1,498 queries /
+ *   ~65 awake minutes, after 0 / 0. The match day with 10 fans polling the captain battle + live table every 30 s
+ *   while a match is on: before 630 queries / ~136 awake minutes (50 in the quiet half hour), after ~190 / ~26 (0).
  */
 
 const MINUTE = 60_000;
@@ -59,6 +63,8 @@ const setupPrisma = createTestPrisma();
 
 interface QueryLog {
   times: number[];
+  /** The statements, in order (to see which ones remain). */
+  queries: string[];
   start(): void;
   stop(): { queries: number; awakeMinutes: number };
 }
@@ -72,8 +78,10 @@ function countingPrisma(clock: () => number): { prisma: PrismaClient; log: Query
   let on = false;
   const log: QueryLog = {
     times: [],
+    queries: [],
     start() {
       log.times = [];
+      log.queries = [];
       on = true;
     },
     stop() {
@@ -85,6 +93,7 @@ function countingPrisma(clock: () => number): { prisma: PrismaClient; log: Query
     // Transaction bookkeeping (BEGIN/COMMIT) rides on the statements around it.
     if (!on || /^(BEGIN|COMMIT|ROLLBACK|DEALLOCATE)/i.test(e.query.trim())) return;
     log.times.push(clock());
+    log.queries.push(e.query);
   });
   return { prisma, log };
 }
@@ -286,9 +295,11 @@ describe('keeping Neon asleep', () => {
     // Captains: 901–906 Salah (1), 907–910 Haaland (2), 911–912 Palmer (3). Live table: 9xx at rank xx − 900.
     const entries = Array.from({ length: 12 }, (_, i) => 901 + i);
     const captainOf = (e: number) => (e <= 906 ? 1 : e <= 910 ? 2 : 3);
+    const tokens: string[] = [];
     for (const e of entries) {
       const user = await registerUser(app, fpl, e);
       await subscribe(app, user.token, `https://push.test/${e}`);
+      tokens.push(user.token);
     }
     // Minute (from T0) → the match state at that minute.
     const at = (m: number) => {
@@ -353,7 +364,19 @@ describe('keeping Neon asleep', () => {
     push.sent = [];
 
     counting.log.start();
-    await simulate(6 * HOUR, async (now) => apply(now));
+    // 10 fans keep Live open while a match is on: the captain battle and the live table every 30 s each.
+    let livePolls = 0;
+    await simulate(6 * HOUR, async (now) => {
+      apply(now);
+      if (!(fpl.fixtures ?? []).some((f) => f.status === 'live')) return;
+      for (const token of tokens.slice(0, 10)) {
+        for (const url of ['/v1/captain-battle', '/v1/league/live']) {
+          const res = await app.inject({ method: 'GET', url, headers: bearer(token) });
+          expect(res.statusCode).toBe(200);
+          livePolls += 1;
+        }
+      }
+    });
     const day = counting.log.stop();
     const times = counting.log.times;
     const window = (from: number, to: number) =>
@@ -361,7 +384,7 @@ describe('keeping Neon asleep', () => {
     console.warn(
       `[db-idle] match day (12:00–18:00Z, 3 fixtures 12:30–16:25Z, 4 goals/assists + 2 league moves): ` +
         `${day.queries} queries, ~${day.awakeMinutes} awake minutes; quiet live stretch 13:00–13:30Z: ` +
-        `${window(60, 90)} queries`,
+        `${window(60, 90)} queries; ${livePolls} live polls (10 fans, captain battle + live table every 30 s)`,
     );
 
     // Every alert exactly once: Salah g1 + g2 (6 fans each), Haaland a1 (4), Palmer g1 (2), one jump, one first.
@@ -376,8 +399,87 @@ describe('keeping Neon asleep', () => {
     expect(tags.filter((t) => t.startsWith('live-'))).toHaveLength(20);
     // Before (every live run read the users, the dedupe counts and the league settings, and wrote its lease):
     // 1,502 queries / ~241 awake minutes, 171 queries in a quiet half hour. After: ~150 / ~25 (each event ≈ 5 min).
+    // With 10 fans polling Live: before the drift-bounded caches, 630 queries / ~136 awake minutes.
     expect(window(60, 90)).toBe(0);
     expect(day.awakeMinutes).toBeLessThanOrEqual(40);
     expect(day.queries).toBeLessThan(300);
+  }, 600_000);
+
+  it('10 users with the app open for 1 hour, no new content: polls are answered without the database', async () => {
+    // 2026-10-26 17:00Z = 19:00 in Israel; between deadlines, nothing live.
+    await boot('2026-10-26T15:00:00.000Z');
+    const users: { token: string }[] = [];
+    for (let n = 0; n < 10; n += 1) users.push(await registerUser(app, fpl, 800 + n));
+    // Some content: a few posts (one liked by every user), so the feed is personalised.
+    const first = await app.inject({
+      method: 'POST',
+      url: '/v1/community/posts',
+      headers: bearer(users[0]?.token ?? ''),
+      payload: { text: 'Who are you captaining?' },
+    });
+    expect(first.statusCode).toBe(201);
+    const postId = (first.json() as { id: string }).id;
+    for (const u of users.slice(1, 4)) {
+      await app.inject({
+        method: 'POST',
+        url: '/v1/community/posts',
+        headers: bearer(u.token),
+        payload: { text: 'Salah, obviously' },
+      });
+    }
+    for (const u of users) {
+      await app.inject({
+        method: 'PUT',
+        url: `/v1/community/posts/${postId}/like`,
+        headers: bearer(u.token),
+      });
+    }
+    await simulate(2 * HOUR);
+    steadyUpstream();
+    await simulate(HOUR);
+
+    // Each user has the app open on Community (head poll every 2 min), News (head every 5 min, stories every
+    // 10 min) and opens the vote screen every 10 min; their polls are spread over the period.
+    const polls: { every: number; url: string }[] = [
+      { every: 2 * MINUTE, url: '/v1/community/posts?limit=5' },
+      { every: 5 * MINUTE, url: '/v1/news?limit=5' },
+      { every: 10 * MINUTE, url: '/v1/news/stories' },
+      { every: 10 * MINUTE, url: '/v1/community-captain' },
+      { every: 10 * MINUTE, url: '/v1/captain-battle' },
+    ];
+    const start = clock.now().getTime();
+    const schedule = users.flatMap((u, i) =>
+      polls.map((p) => ({ ...p, token: u.token, due: start + ((i * 12_000) % p.every) })),
+    );
+    const statuses = new Map<number, number>();
+    const poll = async (now: number) => {
+      for (const s of schedule) {
+        if (s.due > now) continue;
+        s.due += s.every;
+        const res = await app.inject({ method: 'GET', url: s.url, headers: bearer(s.token) });
+        statuses.set(res.statusCode, (statuses.get(res.statusCode) ?? 0) + 1);
+      }
+    };
+    // The app has been open (and polling) before counting starts: caches are warm.
+    await simulate(10 * MINUTE, poll);
+    counting.log.start();
+    await simulate(HOUR, poll);
+    const hour = counting.log.stop();
+    const byStatement = new Map<string, number>();
+    for (const q of counting.log.queries) {
+      const k = q.replace(/\s+/g, ' ').slice(0, 140);
+      byStatement.set(k, (byStatement.get(k) ?? 0) + 1);
+    }
+    console.warn(
+      `[db-idle] 10 users, app open 1 h, no new content: ${hour.queries} queries, ~${hour.awakeMinutes} awake ` +
+        `minutes; statuses ${JSON.stringify([...statuses])}\n` +
+        [...byStatement].map(([q, n]) => `  ${n} × ${q}`).join('\n'),
+    );
+    expect([...statuses.keys()]).toEqual([200]);
+    // Before (Dec 2026): 1,498 queries / ~65 awake minutes (Neon never slept): every community poll read the
+    // viewer's blocks, the head posts + authors + images and the viewer's likes; the vote read its count + the
+    // viewer's pick; sessions were re-read every 30 min, settings / news pages every 10 min. After: none.
+    expect(hour.queries).toBeLessThanOrEqual(5);
+    expect(hour.awakeMinutes).toBeLessThanOrEqual(5);
   }, 600_000);
 });

@@ -342,6 +342,7 @@ async function rememberOwnXPost(
       });
     }
   }
+  ctx.hot.invalidateNews();
 }
 
 // ---------- registry ----------

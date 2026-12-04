@@ -75,12 +75,20 @@ export function communityCaptainRoutes(
         updatedAt: now.toISOString(),
       };
     }
-    const [voters, row] = await Promise.all([
-      prisma.communityCaptainVote.count({ where: { event: target.event, user: { bannedAt: null } } }),
-      target.status === 'locked'
-        ? prisma.communityCaptainResult.findUnique({ where: { event: target.event } })
-        : null,
-    ]);
+    // Read once per change (votes, bans, account deletions, results invalidate it), not per poll.
+    const { voters, result: row } = await ctx.hot.community.voteTally(
+      target.event,
+      target.status,
+      async () => {
+        const [count, result] = await Promise.all([
+          prisma.communityCaptainVote.count({ where: { event: target.event, user: { bannedAt: null } } }),
+          target.status === 'locked'
+            ? prisma.communityCaptainResult.findUnique({ where: { event: target.event } })
+            : null,
+        ]);
+        return { voters: count, result };
+      },
+    );
     return {
       event: target.event,
       status: target.status,
@@ -104,17 +112,17 @@ export function communityCaptainRoutes(
 
   async function stateFor(userId: string): Promise<CommunityCaptainState> {
     const shared = await sharedState();
-    const vote =
-      shared.event === null
+    const event = shared.event;
+    const myPick =
+      event === null
         ? null
-        : await prisma.communityCaptainVote.findUnique({
-            where: { event_userId: { event: shared.event, userId } },
+        : await ctx.hot.community.myVote(event, userId, async () => {
+            const vote = await prisma.communityCaptainVote.findUnique({
+              where: { event_userId: { event, userId } },
+            });
+            return vote?.playerId ?? null;
           });
-    return serialize(
-      CommunityCaptainStateSchema,
-      { ...shared, myPick: vote?.playerId ?? null },
-      'CommunityCaptainState',
-    );
+    return serialize(CommunityCaptainStateSchema, { ...shared, myPick }, 'CommunityCaptainState');
   }
 
   app.get('/v1/community-captain', async (request, reply) => {
@@ -159,6 +167,9 @@ export function communityCaptainRoutes(
       update: { playerId: body.playerId },
       create: { event: body.event, userId: user.id, playerId: body.playerId, createdAt: now },
     });
+    // The voters count may have changed too: drop the tally before the state below is read.
+    ctx.hot.community.setMyVote(body.event, user.id, body.playerId);
+    ctx.hot.invalidateCommunity();
     reply.header('cache-control', CACHE_CONTROL.private).header('vary', 'authorization');
     return stateFor(user.id);
   });

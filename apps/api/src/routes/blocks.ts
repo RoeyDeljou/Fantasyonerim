@@ -43,6 +43,7 @@ export function blockRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth, w
       data: [{ blockerId: user.id, blockedId: userId, createdAt: ctx.clock.now() }],
       skipDuplicates: true,
     });
+    ctx.hot.community.forgetViewer(user.id);
     return reply.code(204).send();
   });
 
@@ -56,6 +57,7 @@ export function blockRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth, w
       if ((await prisma.user.count({ where: { id: userId } })) === 0)
         throw notFound('This user does not exist');
       await prisma.userBlock.deleteMany({ where: { blockerId: user.id, blockedId: userId } });
+      ctx.hot.community.forgetViewer(user.id);
       return reply.code(204).send();
     },
   );

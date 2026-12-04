@@ -87,6 +87,8 @@ export function uploadRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth, 
     const variants = storeVariants(ctx.media, storageKey, image.bytes)
       .then(async (stored) => {
         await prisma.upload.updateMany({ where: { id: uploadId }, data: { variants: stored } });
+        // The post may already be on the feed head (variants finish after the response).
+        ctx.hot.invalidateCommunity();
         request.log.info(
           { uploadId, variants: stored.length, ms: Math.round(performance.now() - started) },
           'upload variants stored',

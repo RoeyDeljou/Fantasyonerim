@@ -8,6 +8,7 @@ import {
   NewsPageSchema,
   StoriesSchema,
   type NewsFilter,
+  type Stories,
 } from '@fant/shared';
 import type { Prisma } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
@@ -15,7 +16,8 @@ import { z } from 'zod';
 import type { AppContext } from '../context.js';
 import { badRequest, notFound } from '../errors.js';
 import { toNewsItem } from '../news/serialize.js';
-import { HOT_POLICY } from '../perf/hotData.js';
+import type { HotPolicy } from '../perf/hotCache.js';
+import { BOOT_FRESH_MS, HOT_POLICY } from '../perf/hotData.js';
 import { CACHE_CONTROL, sendHot } from '../perf/http.js';
 import { parseInput, serialize } from '../validate.js';
 import { cleanQuery } from './query.js';
@@ -68,8 +70,25 @@ const NEWS_MEDIA_INCLUDE = {
   },
 } as const satisfies Prisma.NewsItemInclude;
 
+const STORIES_KEY = 'news:stories';
+
 export function newsRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { prisma } = ctx;
+
+  /** Stories are re-read when the first one shown expires (or on a news write / the drift TTL). */
+  function storiesPolicy(): HotPolicy {
+    const policy = ctx.hot.driftPolicy(STORIES_KEY, HOT_POLICY.stories, BOOT_FRESH_MS.stories);
+    const stored = ctx.hot.cache.peek<Stories>(STORIES_KEY);
+    const age = ctx.hot.cache.ageOf(STORIES_KEY);
+    if (stored === undefined || age === null) return policy;
+    const storedAt = ctx.clock.now().getTime() - age;
+    const firstExpiry = Math.min(
+      ...stored.items.map((s) => (s.expiresAt === null ? Infinity : Date.parse(s.expiresAt))),
+    );
+    return firstExpiry - storedAt < policy.freshMs
+      ? { ...policy, freshMs: Math.max(0, firstExpiry - storedAt), staleMs: 0 }
+      : policy;
+  }
 
   app.get('/v1/news', async (request, reply) => {
     const query = parseInput(NewsPageQuerySchema, cleanQuery(request.query));
@@ -82,44 +101,50 @@ export function newsRoutes(app: FastifyInstance, ctx: AppContext): void {
       );
     }
     const key = `news:page:${filter ?? 'all'}:${query.limit}:${query.cursor ?? ''}`;
-    const { body } = await ctx.hot.cache.get(key, HOT_POLICY.news, async () => {
-      // hiddenAt: null also excludes suppressed dedupe placeholders (they are always hidden).
-      // Filtered queries use the (hiddenAt, source, publishedAt DESC) index.
-      const where: Prisma.NewsItemWhereInput = {
-        hiddenAt: null,
-        source: filter === null ? { not: 'instagram_story' } : { in: [...NEWS_FILTER_SOURCES[filter]] },
-      };
-      if (cursor !== null) {
-        where.OR = [
-          { publishedAt: { lt: cursor.publishedAt } },
-          { publishedAt: cursor.publishedAt, id: { lt: cursor.id } },
-        ];
-      }
-      const rows = await prisma.newsItem.findMany({
-        where,
-        orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
-        take: query.limit + 1,
-        include: NEWS_MEDIA_INCLUDE,
-      });
-      const page = rows.slice(0, query.limit);
-      const last = page[page.length - 1];
-      return {
-        build: () =>
-          serialize(NewsPageSchema, {
-            items: page.map((row) => toNewsItem(row, ctx.mediaUrl)),
-            nextCursor:
-              rows.length > query.limit && last !== undefined
-                ? encodeNewsCursor(last.publishedAt, last.id, filter)
-                : null,
-          }),
-      };
-    });
+    const { body } = await ctx.hot.cache.get(
+      key,
+      ctx.hot.driftPolicy(key, HOT_POLICY.news, BOOT_FRESH_MS.news),
+      async () => {
+        // hiddenAt: null also excludes suppressed dedupe placeholders (they are always hidden).
+        // Filtered queries use the (hiddenAt, source, publishedAt DESC) index.
+        const where: Prisma.NewsItemWhereInput = {
+          hiddenAt: null,
+          source: filter === null ? { not: 'instagram_story' } : { in: [...NEWS_FILTER_SOURCES[filter]] },
+        };
+        if (cursor !== null) {
+          where.OR = [
+            { publishedAt: { lt: cursor.publishedAt } },
+            { publishedAt: cursor.publishedAt, id: { lt: cursor.id } },
+          ];
+        }
+        const rows = await prisma.newsItem.findMany({
+          where,
+          orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
+          take: query.limit + 1,
+          include: NEWS_MEDIA_INCLUDE,
+        });
+        const page = rows.slice(0, query.limit);
+        const last = page[page.length - 1];
+        return {
+          build: () =>
+            serialize(NewsPageSchema, {
+              items: page.map((row) => toNewsItem(row, ctx.mediaUrl)),
+              nextCursor:
+                rows.length > query.limit && last !== undefined
+                  ? encodeNewsCursor(last.publishedAt, last.id, filter)
+                  : null,
+            }),
+        };
+      },
+    );
     return sendHot(request, reply, body, CACHE_CONTROL.news);
   });
 
   // The filter chips that have something to show, in display order: one grouped query over visible items.
   app.get('/v1/news/filters', async (request, reply) => {
-    const { body } = await ctx.hot.cache.get('news:filters', HOT_POLICY.news, async () => {
+    const filtersKey = 'news:filters';
+    const policy = ctx.hot.driftPolicy(filtersKey, HOT_POLICY.news, BOOT_FRESH_MS.news);
+    const { body } = await ctx.hot.cache.get(filtersKey, policy, async () => {
       const groups = await prisma.newsItem.groupBy({
         by: ['source'],
         where: { hiddenAt: null, source: { in: FILTERED_SOURCES } },
@@ -138,7 +163,7 @@ export function newsRoutes(app: FastifyInstance, ctx: AppContext): void {
   });
 
   app.get('/v1/news/stories', async (request, reply) => {
-    const { body } = await ctx.hot.cache.get('news:stories', HOT_POLICY.stories, async () => {
+    const { body } = await ctx.hot.cache.get(STORIES_KEY, storiesPolicy(), async () => {
       const rows = await prisma.newsItem.findMany({
         where: { source: 'instagram_story', hiddenAt: null, expiresAt: { gt: ctx.clock.now() } },
         orderBy: [{ publishedAt: 'asc' }, { id: 'asc' }],
@@ -153,11 +178,16 @@ export function newsRoutes(app: FastifyInstance, ctx: AppContext): void {
 
   app.get('/v1/news/:id', async (request, reply) => {
     const { id } = parseInput(ParamsSchema, request.params);
-    const { body } = await ctx.hot.cache.get(`news:item:${id}`, HOT_POLICY.news, async () => {
-      const row = await prisma.newsItem.findUnique({ where: { id }, include: NEWS_MEDIA_INCLUDE });
-      if (row === null || row.hiddenAt !== null) throw notFound('This news item does not exist');
-      return { build: () => serialize(NewsItemSchema, toNewsItem(row, ctx.mediaUrl)) };
-    });
+    const itemKey = `news:item:${id}`;
+    const { body } = await ctx.hot.cache.get(
+      itemKey,
+      ctx.hot.driftPolicy(itemKey, HOT_POLICY.news, BOOT_FRESH_MS.news),
+      async () => {
+        const row = await prisma.newsItem.findUnique({ where: { id }, include: NEWS_MEDIA_INCLUDE });
+        if (row === null || row.hiddenAt !== null) throw notFound('This news item does not exist');
+        return { build: () => serialize(NewsItemSchema, toNewsItem(row, ctx.mediaUrl)) };
+      },
+    );
     return sendHot(request, reply, body, CACHE_CONTROL.news);
   });
 }

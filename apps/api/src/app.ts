@@ -261,6 +261,18 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       // The job runner's cached settings / integration rows (its DB-free checks read them).
       jobsRef.current?.invalidateCaches();
     }
+    // Community, profile and moderation writes can change the community feed head or the captain vote (posts,
+    // likes, comments, names, avatars, roles, bans, account deletion): their in-memory copies are re-read on the
+    // next poll, which is answered from memory until then (community/cache.ts).
+    if (
+      request.method !== 'GET' &&
+      request.method !== 'HEAD' &&
+      // A 5xx may follow a committed write (e.g. a failed image purge after a delete); 4xx changed nothing.
+      (reply.statusCode < 400 || reply.statusCode >= 500) &&
+      /^\/v1\/(community|me|admin)([/?-]|$)/.test(request.url)
+    ) {
+      ctx.hot.invalidateCommunity();
+    }
     return payload;
   });
 
@@ -274,7 +286,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
 
   const auth = createAuth(ctx);
-  ctx.forgetUser = (userId) => auth.forgetUser(userId);
+  ctx.forgetUser = (userId) => {
+    auth.forgetUser(userId);
+    ctx.hot.community.forgetViewer(userId);
+  };
   // Polling from 150 phones must never trip the global limit: a signed-in request counts against its user (CGNAT
   // puts whole carriers / a pub's Wi-Fi behind one IP). The key never costs a DB query: it uses the session cache
   // only, so public routes (config, bootstrap, fixtures, news, league…) don't resolve the session at all; a token
