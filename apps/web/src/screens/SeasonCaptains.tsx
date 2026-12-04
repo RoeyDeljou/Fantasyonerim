@@ -97,7 +97,7 @@ function SeasonList({ rows: all }: { rows: readonly SeasonCaptainRow[] }) {
   const { t } = useI18n();
   const me = useMe();
   const fpl = useFplIndex();
-  const { interval } = useLivePollInterval();
+  const { poll } = useLivePollInterval();
   const myEntry = me.data?.entryId ?? null;
   const [expanded, setExpanded] = useState(false);
   const { items, hidden } = seasonPreview(all, myEntry, expanded);
@@ -179,7 +179,7 @@ function SeasonList({ rows: all }: { rows: readonly SeasonCaptainRow[] }) {
         title={selected?.subtitle ?? selected?.name ?? ''}
         event={fpl.index?.bootstrap.currentEvent ?? null}
         index={fpl.index}
-        liveInterval={interval}
+        liveInterval={poll}
         onClose={() => setEntryParam(null)}
       />
     </>

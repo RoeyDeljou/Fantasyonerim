@@ -1860,6 +1860,76 @@ async function journeys(browser) {
     await ctx.close();
   });
 
+  await step(
+    'live window: the live table polls only while a match is live, once more after the last one ends, then never (until a resume)',
+    async () => {
+      const token = await page.evaluate(() => globalThis.localStorage.getItem('fant.token'));
+      const ctx = await newContext(browser);
+      await ctx.addInitScript((tok) => globalThis.localStorage.setItem('fant.token', tok), token);
+      let league = 0;
+      let fixtureCalls = 0;
+      ctx.on('request', (r) => {
+        if (r.url().startsWith(`${API}/v1/league/live`)) league++;
+      });
+      // The real (demo) GW has a live match; `over` turns every match of it into a finished one (GW over).
+      let over = false;
+      await ctx.route(
+        (u) => u.origin === API && u.pathname === '/v1/fpl/fixtures',
+        async (r) => {
+          if (r.request().method() === 'OPTIONS') return r.continue();
+          fixtureCalls++;
+          const res = await r.fetch();
+          const list = await res.json();
+          return r.fulfill(json(over ? list.map((f) => ({ ...f, status: 'finished', minutes: 90 })) : list));
+        },
+      );
+      const p = await ctx.newPage();
+      watch(p, 'live-window');
+      await p.clock.install();
+      await p.goto(`${WEB}/live/`);
+      await p.locator('main ol li button').first().waitFor();
+      await p.getByText('מתעדכן כל 30 שניות').waitFor();
+      await sleep(1_000);
+      const run = async (ms) => {
+        for (let t = 0; t < ms; t += 1_000) {
+          await p.clock.runFor(1_000);
+          await sleep(3);
+        }
+        await sleep(300);
+      };
+      // Live: the table polls.
+      let at = league;
+      await run(40_000);
+      assert(league > at, 'the live table polls while a match is live');
+      // The last match ends: the fixtures poll (still ~30 s) sees it, the live badge goes away.
+      over = true;
+      const fx = fixtureCalls;
+      await run(40_000);
+      assert(fixtureCalls > fx, 'fixtures re-checked');
+      await p.getByText('מתעדכן כל 30 שניות').waitFor({ state: 'detached' });
+      // Exactly one more live-table fetch a couple of minutes later…
+      at = league;
+      await run(3 * 60_000);
+      assert(league === at + 1, `one final refetch after the last match (got ${league - at})`);
+      // …then nothing, however long the screen stays open (GW over → next deadline).
+      at = league;
+      const fxAt = fixtureCalls;
+      await run(15 * 60_000);
+      assert(league === at, `no live-table polling between gameweeks (got ${league - at})`);
+      assert(fixtureCalls === fxAt, `no fixtures polling between gameweeks (got ${fixtureCalls - fxAt})`);
+      // Returning to the app refreshes once.
+      await setVisibility(p, 'hidden');
+      await p.clock.fastForward('05:00');
+      await sleep(300);
+      assert(league === at, 'nothing while hidden');
+      await setVisibility(p, 'visible');
+      await waitUntil(() => league > at, 'the live table refetched on resume', 8_000);
+      await sleep(500);
+      assert(league === at + 1, `one refetch on resume (got ${league - at})`);
+      await ctx.close();
+    },
+  );
+
   await step('Captain Battle lists the configured rows plus "my captain"', async () => {
     await page.goto(`${WEB}/live/?view=captains`);
     await page.getByText('הקפטן שלי').first().waitFor();
@@ -2233,9 +2303,9 @@ async function journeys(browser) {
       await sheet.getByRole('tab', { name: 'נתוני שחקנים' }).click();
       assert((await sheet.locator('[data-testid=fixture-player]').count()) === 3, 'live players render');
       await sheet.getByRole('tab', { name: 'פרטי משחק' }).click();
-      // The next poll (30 s while live) brings the new BPS and minute without any tap.
+      // The next poll (30 s ± 15 % while live) brings the new BPS and minute without any tap.
       const before = polls;
-      await p.clock.fastForward('00:31');
+      await p.clock.fastForward('00:36');
       await waitUntil(() => polls > before, 'a second live poll');
       await p.waitForFunction(() =>
         document

@@ -16,7 +16,7 @@ import {
   useLivePollInterval,
   useMe,
 } from '@/lib/queries';
-import type { FplIndex } from '@/lib/queries';
+import type { FplIndex, LivePoll } from '@/lib/queries';
 import { qk } from '@/lib/queries';
 import { useQueryClient } from '@tanstack/react-query';
 import type { InfiniteData } from '@tanstack/react-query';
@@ -67,7 +67,7 @@ function LiveActionInner() {
   const [viewParam, setView] = useQueryParam('view');
   const view: View = viewParam === 'captains' ? 'captains' : 'table';
   const fpl = useFplIndex();
-  const { interval, isLive } = useLivePollInterval();
+  const { poll, isLive } = useLivePollInterval();
 
   return (
     <div className="flex flex-col gap-3">
@@ -91,9 +91,9 @@ function LiveActionInner() {
       ) : !fpl.index ? (
         <ErrorState error={fpl.error} onRetry={() => fpl.refetch()} />
       ) : view === 'table' ? (
-        <LiveTable index={fpl.index} interval={interval} />
+        <LiveTable index={fpl.index} poll={poll} />
       ) : (
-        <CaptainBattleView index={fpl.index} interval={interval} />
+        <CaptainBattleView index={fpl.index} poll={poll} />
       )}
     </div>
   );
@@ -258,11 +258,11 @@ function FixtureCard({
 
 // ---------- live table ----------
 
-function LiveTable({ index, interval }: { index: FplIndex; interval: number }) {
+function LiveTable({ index, poll }: { index: FplIndex; poll: LivePoll }) {
   const { t, f } = useI18n();
   const config = useConfig();
   const leagueSet = !!config.data?.league;
-  const league = useLiveLeague(interval, leagueSet);
+  const league = useLiveLeague(poll, leagueSet);
   const me = useMe();
   const [entryParam, setEntryParam] = useQueryParam('entry');
   const selectedId = FplEntryIdSchema.safeParse(entryParam ?? undefined);
@@ -347,7 +347,7 @@ function LiveTable({ index, interval }: { index: FplIndex; interval: number }) {
           title={selected?.managerName ?? ''}
           event={first?.event ?? index.bootstrap.currentEvent}
           index={index}
-          liveInterval={interval}
+          liveInterval={poll}
           onClose={() => setEntryParam(null)}
         />
       </>
@@ -432,9 +432,9 @@ const LiveLeagueRowItem = memo(function LiveLeagueRowItem({
 
 // ---------- captain battle ----------
 
-function CaptainBattleView({ index, interval }: { index: FplIndex; interval: number }) {
+function CaptainBattleView({ index, poll }: { index: FplIndex; poll: LivePoll }) {
   const { t, f } = useI18n();
-  const battle = useCaptainBattle(interval);
+  const battle = useCaptainBattle(poll);
   const fixtures = useFixtures(battle.data?.event ?? null);
   const me = useMe();
   const isAdmin = me.data?.role === 'admin';

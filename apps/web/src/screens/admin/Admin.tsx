@@ -32,15 +32,8 @@ import { GameweekSchema } from '@fant/shared';
 import { fmt, plural, useI18n } from '@/i18n';
 import type { Messages } from '@/i18n';
 import { isApiError } from '@/lib/api';
-import {
-  useAdminSettings,
-  useAdmins,
-  useConfig,
-  useCreateAdmin,
-  useEntry,
-  useFplIndex,
-  useSaveAdminSettings,
-} from '@/lib/queries';
+import { useConfig, useEntry, useFplIndex } from '@/lib/queries';
+import { useAdminSettings, useAdmins, useCreateAdmin, useSaveAdminSettings } from '@/lib/adminQueries';
 import type { FplIndex } from '@/lib/queries';
 import {
   ArrowDownIcon,

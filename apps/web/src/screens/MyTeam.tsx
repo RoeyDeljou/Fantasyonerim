@@ -144,10 +144,10 @@ function TeamView({
   onGw(gw: Gameweek): void;
 }) {
   const { t } = useI18n();
-  const { interval } = useLivePollInterval();
+  const { poll } = useLivePollInterval();
   const entry = useEntry(entryId);
   const picks = usePicks(entryId, gw);
-  const live = useEntryLive(entryId, gw, gw === current ? interval : false);
+  const live = useEntryLive(entryId, gw, gw === current ? poll : false);
   const fixtures = useFixtures(gw);
   const [selected, setSelected] = useState<Pick | null>(null);
 

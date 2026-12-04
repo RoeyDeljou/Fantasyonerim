@@ -21,6 +21,14 @@ const FROZEN_GAP_MS = 30_000;
 let wired = false;
 let lastResume = 0;
 
+/**
+ * No touch, key, scroll or wheel for this long → the user is away (a desktop tab left open on a screen, a phone on
+ * the table with auto-lock off). Background polls that reach the database stop then (`userAway`), so a forgotten
+ * tab can't keep it awake around the clock; the first interaction back counts as a resume (one refetch).
+ */
+export const AWAY_MS = 15 * 60_000;
+let lastInput = Date.now();
+
 function visible(): boolean {
   return document.visibilityState !== 'hidden';
 }
@@ -30,6 +38,24 @@ function emitResume(): void {
   if (now - lastResume < COALESCE_MS) return;
   lastResume = now;
   resumeListeners.forEach((l) => l());
+}
+
+/** True when nobody has touched (or reopened) the app for AWAY_MS (see above). */
+export function userAway(now = Date.now()): boolean {
+  wire();
+  return now - Math.max(lastInput, lastResume) > AWAY_MS;
+}
+
+function input(): void {
+  const away = userAway();
+  lastInput = Date.now();
+  if (away && visible()) emitResume();
+}
+
+/** When the user last touched, typed or scrolled (lib/updates.ts: never reload under their fingers). */
+export function lastInputAt(): number {
+  wire();
+  return lastInput;
 }
 
 function wire(): void {
@@ -45,6 +71,10 @@ function wire(): void {
   window.addEventListener('focus', () => {
     if (visible()) emitResume();
   });
+  // Capture: scroll doesn't bubble, but this still sees the tab shell's inner scroller (lib/scroller.ts).
+  for (const type of ['pointerdown', 'keydown', 'input', 'wheel', 'touchmove', 'scroll'] as const) {
+    window.addEventListener(type, input, { capture: true, passive: true });
+  }
   let beat = Date.now();
   window.setInterval(() => {
     const now = Date.now();

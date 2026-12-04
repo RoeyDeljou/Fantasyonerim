@@ -14,7 +14,7 @@ import {
   useResolveReport,
   useRestoreNews,
   useSetUserEmail,
-} from '@/lib/queries';
+} from '@/lib/adminQueries';
 import { isEmailTaken } from '@/lib/api';
 import { useAdminRemoveAvatar } from '@/lib/avatarApi';
 import { useSection } from '@/i18n/section';

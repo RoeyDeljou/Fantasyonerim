@@ -6,7 +6,7 @@ import { CreateAdminInviteBodySchema } from '@fant/shared';
 import type { AdminInvite, AdminInviteCreated } from '@fant/shared';
 import { fmt, plural, useI18n } from '@/i18n';
 import { Collapsible, loadProblem, saveProblem } from '@/components/Collapsible';
-import { useAdminInvites, useCreateInvite, useRevokeInvite } from '@/lib/queries';
+import { useAdminInvites, useCreateInvite, useRevokeInvite } from '@/lib/adminQueries';
 import { BottomSheet } from '@/components/BottomSheet';
 import { RelativeTime } from '@/components/news/parts';
 import { CheckIcon, CopyIcon, InfoIcon, PlusIcon, ShareIcon } from '@/components/icons';

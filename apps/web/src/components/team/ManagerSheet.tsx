@@ -7,7 +7,7 @@ import { isApiError } from '@/lib/api';
 import { useEntry, useEntryLive, useFixtures, usePicks } from '@/lib/queries';
 import { useLeagueAvatars } from '@/lib/avatarApi';
 import { UserAvatar } from '../UserAvatar';
-import type { FplIndex } from '@/lib/queries';
+import type { FplIndex, LivePoll } from '@/lib/queries';
 import { BottomSheet } from '../BottomSheet';
 import { EmptyState, ErrorState, Skeleton } from '../ui';
 import { Pitch } from './Pitch';
@@ -26,7 +26,8 @@ export function ManagerSheet({
   title: string;
   event: Gameweek | null;
   index: FplIndex | undefined;
-  liveInterval: number | false;
+  /** The current GW's live window (`useLivePollInterval`); only applied when `event` is the current GW. */
+  liveInterval: LivePoll;
   onClose(): void;
 }) {
   const { t } = useI18n();
@@ -52,12 +53,12 @@ function ManagerTeam({
   name: string;
   event: Gameweek;
   index: FplIndex;
-  liveInterval: number | false;
+  liveInterval: LivePoll;
 }) {
   const { t } = useI18n();
   const entry = useEntry(entryId);
   const picks = usePicks(entryId, event);
-  const live = useEntryLive(entryId, event, liveInterval);
+  const live = useEntryLive(entryId, event, event === index.bootstrap.currentEvent ? liveInterval : false);
   const fixtures = useFixtures(event);
   const avatars = useLeagueAvatars();
   const liveByPlayer = useMemo(

@@ -3,8 +3,7 @@
 import { skipToken, useQuery } from '@tanstack/react-query';
 import { SeasonCaptainsSchema } from '@fant/shared';
 import { request } from './api';
-import { jittered } from './jitter';
-import { qk, ROUNDUP_BUILDING_POLL_MS } from './queries';
+import { qk } from './queries';
 
 /**
  * Season Captain Battle data. Lives outside api.ts / queries.ts so that only the lazy season chunk
@@ -13,13 +12,10 @@ import { qk, ROUNDUP_BUILDING_POLL_MS } from './queries';
 export function useSeasonCaptains(enabled: boolean) {
   return useQuery({
     queryKey: qk.seasonCaptains,
-    // Public (no viewer key). Re-checked every minute while it is still being built.
+    // Public (no viewer key). DB-backed and changes once per GW: no polling — mount, focus and pull-to-refresh.
     queryFn: enabled
       ? ({ signal }) => request('GET', '/v1/league/season-captains', SeasonCaptainsSchema, { signal })
       : skipToken,
     staleTime: (q) => (q.state.data?.status === 'ready' ? 10 * 60_000 : 30_000),
-    refetchInterval: (q) =>
-      q.state.data?.status === 'building' ? jittered(ROUNDUP_BUILDING_POLL_MS) : false,
-    refetchIntervalInBackground: false,
   });
 }

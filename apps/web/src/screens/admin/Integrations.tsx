@@ -20,7 +20,7 @@ import {
   usePostNews,
   useSyncIntegration,
   useUpdateIntegration,
-} from '@/lib/queries';
+} from '@/lib/adminQueries';
 import { BottomSheet } from '@/components/BottomSheet';
 import {
   ApplePodcastsIcon,

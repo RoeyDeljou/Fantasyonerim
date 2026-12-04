@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { FixtureSchema, FplPlayerIdSchema, PlayerSchema } from '@fant/shared';
 import type { Fixture, Player } from '@fant/shared';
+import { POLL_JITTER } from './jitter';
 import {
+  RESULT_POLL_MS,
+  RESULT_POLL_WINDOW_MS,
+  VOTE_CLOSING_WINDOW_MS,
   availabilityFlag,
   buildSearchIndex,
+  captainVotePollMs,
   needsResultPoll,
   normalizeName,
   opponentText,
@@ -195,6 +200,61 @@ describe('needsResultPoll', () => {
     expect(needsResultPoll({ status: 'locked', result: result('tied') })).toBe(false);
     expect(needsResultPoll({ status: 'open', result: null })).toBe(false);
     expect(needsResultPoll(undefined)).toBe(false);
+  });
+});
+
+describe('captainVotePollMs (DB-backed: as lazy as possible)', () => {
+  const now = Date.parse('2026-11-20T12:00:00Z');
+  const MIN = 60_000;
+  const at = (ms: number) => new Date(now + ms).toISOString();
+  const result = (status: string) => ({ status }) as never;
+  const near30 = (v: number | false) => {
+    expect(v).not.toBe(false);
+    expect(v).toBeGreaterThanOrEqual(RESULT_POLL_MS * (1 - POLL_JITTER) - 1);
+    expect(v).toBeLessThanOrEqual(RESULT_POLL_MS * (1 + POLL_JITTER) + 1);
+  };
+
+  it('open with the deadline far off: no polling; a timer for the last minutes when they are near', () => {
+    expect(
+      captainVotePollMs({ status: 'open', deadline: at(3 * 24 * 60 * MIN), result: null }, now, now),
+    ).toBe(false);
+    expect(captainVotePollMs({ status: 'open', deadline: at(60 * MIN), result: null }, now, now)).toBe(
+      60 * MIN - VOTE_CLOSING_WINDOW_MS,
+    );
+  });
+
+  it('~30 s in the last 10 minutes before the deadline', () => {
+    near30(captainVotePollMs({ status: 'open', deadline: at(9 * MIN), result: null }, now, now));
+    // Past the deadline but the copy still says open: ask until the server says locked.
+    near30(captainVotePollMs({ status: 'open', deadline: at(-MIN), result: null }, now, now));
+  });
+
+  it('~30 s while a locked vote waits for its tally, for a bounded time', () => {
+    near30(captainVotePollMs({ status: 'locked', deadline: at(-2 * MIN), result: null }, now, now));
+    near30(
+      captainVotePollMs({ status: 'locked', deadline: at(-2 * MIN), result: result('pending') }, now, now),
+    );
+    expect(
+      captainVotePollMs(
+        { status: 'locked', deadline: at(-RESULT_POLL_WINDOW_MS - MIN), result: null },
+        now,
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      captainVotePollMs({ status: 'locked', deadline: at(-2 * MIN), result: result('decided') }, now, now),
+    ).toBe(false);
+  });
+
+  it('never while not open yet, without a deadline, without data, or with the user away', () => {
+    expect(captainVotePollMs({ status: 'not_open', deadline: at(9 * MIN), result: null }, now, now)).toBe(
+      false,
+    );
+    expect(captainVotePollMs({ status: 'open', deadline: null, result: null }, now, now)).toBe(false);
+    expect(captainVotePollMs(undefined, 0, now)).toBe(false);
+    expect(captainVotePollMs({ status: 'open', deadline: at(5 * MIN), result: null }, now, now, true)).toBe(
+      false,
+    );
   });
 });
 

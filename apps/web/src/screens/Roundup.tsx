@@ -424,7 +424,7 @@ function RoundupTable({ data, index }: { data: GameweekRoundup; index: FplIndex 
   const { t } = useI18n();
   const me = useMe();
   const myEntry = me.data?.entryId ?? null;
-  const { interval } = useLivePollInterval();
+  const { poll } = useLivePollInterval();
   // Expanded per GW: opening another GW starts collapsed again.
   const [expandedGw, setExpandedGw] = useState<number | null>(null);
   const expanded = expandedGw === data.event;
@@ -482,7 +482,7 @@ function RoundupTable({ data, index }: { data: GameweekRoundup; index: FplIndex 
         title={selected?.managerName ?? ''}
         event={data.event}
         index={index}
-        liveInterval={interval}
+        liveInterval={poll}
         onClose={() => setEntryParam(null)}
       />
     </section>

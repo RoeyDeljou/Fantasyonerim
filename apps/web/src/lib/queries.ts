@@ -13,7 +13,6 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import type {
-  AdminSettings,
   Bootstrap,
   Fixture,
   FplFixtureId,
@@ -28,12 +27,6 @@ import type {
   PlTeam,
   Player,
   UpdateMeBody,
-  AdminNewsBody,
-  AdminPushBody,
-  IntegrationId,
-  IntegrationList,
-  IntegrationStatus,
-  IntegrationUpdateBody,
   NewsFilter,
   NewsItemId,
   NewsPage,
@@ -44,29 +37,42 @@ import type {
   CommunityPage,
   CommunityPost,
   CreatePostBody,
-  HiddenNewsList,
   PostId,
   ReportBody,
-  ReportGroup,
   UserId,
-  AdminUser,
-  BroadcastBody,
-  ChangePasswordBody,
 } from '@fant/shared';
 import type { InfiniteData, QueryClient as QC } from '@tanstack/react-query';
 import { api, isApiError, isBannedError } from './api';
-import type { CreateAdminBody, ResolveAction } from './api';
 import { PERSIST_MAX_AGE } from './persist';
 import { isGuest } from './guest';
-import { jittered } from './jitter';
+import { dueIn, lastFetchAt } from './jitter';
+import {
+  LIVE_POLL_MS,
+  anyLive,
+  bootstrapPollMs,
+  fixturesPollMs,
+  liveDataPollMs,
+  trackLive,
+  type LivePoll,
+  type LiveWindow,
+} from './livePoll';
+import { userAway } from './resume';
 
-/** A poll interval (or none) with fresh ±15 % jitter on every cycle (lib/jitter.ts). */
-function everyJittered(ms: number | false): false | (() => number) {
-  return ms === false ? false : () => jittered(ms);
+export { LIVE_POLL_MS, anyLive };
+export type { LivePoll, LiveWindow };
+
+/**
+ * A background poll of DB-backed data (news / community "new posts", stories…): every `ms` (jittered, aligned on
+ * the last fetch so several observers make one request) while the screen is mounted and the app is in the
+ * foreground (`refetchIntervalInBackground: false`), and not at all once the user is away (lib/resume.ts) — so a
+ * forgotten open tab can't keep the database awake. Returning refetches once (focus / resume).
+ */
+function backgroundPoll(ms: number) {
+  return (q: { state: { dataUpdatedAt: number; errorUpdatedAt: number } }): number | false => {
+    const now = Date.now();
+    return userAway(now) ? false : dueIn(ms, lastFetchAt(q), now);
+  };
 }
-
-export const LIVE_POLL_MS = 30_000;
-export const IDLE_POLL_MS = 5 * 60_000;
 
 export const qk = {
   config: ['config'] as const,
@@ -119,12 +125,12 @@ export const qk = {
 
 export const COMMUNITY_PAGE_SIZE = 20;
 /** "New posts" check while the Community tab is visible. */
-export const COMMUNITY_HEAD_POLL_MS = 60_000;
+export const COMMUNITY_HEAD_POLL_MS = 2 * 60_000;
 
 export const NEWS_PAGE_SIZE = 15;
 /** "New posts" check while the News tab is visible. */
-export const NEWS_HEAD_POLL_MS = 2 * 60_000;
-export const STORIES_POLL_MS = 5 * 60_000;
+export const NEWS_HEAD_POLL_MS = 5 * 60_000;
+export const STORIES_POLL_MS = 10 * 60_000;
 
 /**
  * A sleeping API (free hosting tier) takes up to ~60 s to wake: network errors and proxy 5xx keep retrying with
@@ -176,11 +182,6 @@ export function makeQueryClient(): QueryClient {
   });
   for (const prefix of PERSISTED_PREFIXES) qc.setQueryDefaults(prefix, { gcTime: PERSIST_MAX_AGE });
   return qc;
-}
-
-/** True while any fixture in the list is being played. */
-export function anyLive(fixtures: readonly Fixture[] | undefined): boolean {
-  return !!fixtures?.some((f) => f.status === 'live');
 }
 
 // ---------- public / FPL ----------
@@ -276,8 +277,13 @@ export function useConfig() {
   return useQuery(configQuery());
 }
 
+/** No polling except one re-read just after the next deadline (lib/livePoll.ts `bootstrapPollMs`; FPL/CDN-backed). */
 export function useBootstrap() {
-  return useQuery(bootstrapQuery());
+  return useQuery({
+    ...bootstrapQuery(),
+    refetchInterval: (q) => bootstrapPollMs(q.state.data, lastFetchAt(q), Date.now()),
+    refetchIntervalInBackground: false,
+  });
 }
 
 export interface FplIndex {
@@ -302,13 +308,15 @@ export function useFplIndex() {
 
 /**
  * Fixtures of one GW (`null` = not known yet → idle). Always pass the GW explicitly: without `?event=` the
- * API returns the whole season. Polls 30 s while a match is live, 5 min otherwise; paused when hidden.
+ * API returns the whole season. FPL-backed (no database): this is the app's "is anything live now?" check — ~30 s
+ * while a match is live, every couple of minutes around a kickoff, otherwise no polling (lib/livePoll.ts
+ * `fixturesPollMs`). Paused when hidden.
  */
 export function useFixtures(event: Gameweek | null) {
   return useQuery({
     queryKey: qk.fixtures(event),
     queryFn: event === null ? skipToken : ({ signal }) => api.fixtures(event, { signal }),
-    refetchInterval: (q) => jittered(anyLive(q.state.data) ? LIVE_POLL_MS : IDLE_POLL_MS),
+    refetchInterval: (q) => fixturesPollMs(q.state.data, lastFetchAt(q), Date.now()),
     refetchIntervalInBackground: false,
   });
 }
@@ -331,7 +339,9 @@ export function useFixtureDetail(id: FplFixtureId | null, liveHint = false) {
     queryKey: id ? qk.fixtureDetail(id) : ['fpl', 'fixture', 'none'],
     queryFn: id ? ({ signal }) => api.fixtureDetail(id, { signal }) : skipToken,
     refetchInterval: (q) =>
-      liveHint || fixtureInPlay(q.state.data?.fixture.status) ? jittered(FIXTURE_DETAIL_LIVE_POLL_MS) : false,
+      liveHint || fixtureInPlay(q.state.data?.fixture.status)
+        ? dueIn(FIXTURE_DETAIL_LIVE_POLL_MS, lastFetchAt(q), Date.now())
+        : false,
     refetchIntervalInBackground: false,
     staleTime: 30_000,
   });
@@ -343,11 +353,22 @@ export function useCurrentFixtures() {
   return useFixtures(bootstrap.data?.currentEvent ?? null);
 }
 
-/** Poll interval for live screens, driven by the current GW's fixtures. */
-export function useLivePollInterval(): { interval: number; isLive: boolean } {
-  const fixtures = useCurrentFixtures();
-  const isLive = anyLive(fixtures.data);
-  return { interval: isLive ? LIVE_POLL_MS : IDLE_POLL_MS, isLive };
+/**
+ * The live window of the current GW (lib/livePoll.ts), driven by its fixtures: what the live screens hand to
+ * `useLiveLeague` / `useCaptainBattle` / `useEntryLive`. `isLive` = a match is being played right now.
+ */
+export function useLivePollInterval(): { poll: LiveWindow; isLive: boolean } {
+  const bootstrap = useBootstrap();
+  const event = bootstrap.data?.currentEvent ?? null;
+  const fixtures = useFixtures(event);
+  const poll = trackLive(event, fixtures.data, fixtures.dataUpdatedAt, Date.now());
+  return { poll, isLive: poll.live };
+}
+
+/** The refetchInterval of a live query: by the live window (lib/livePoll.ts `liveDataPollMs`). */
+function livePoll(poll: LivePoll) {
+  return (q: { state: { dataUpdatedAt: number; errorUpdatedAt: number } }) =>
+    liveDataPollMs(poll, lastFetchAt(q), Date.now());
 }
 
 export function useEntry(id: FplEntryId | null) {
@@ -366,11 +387,12 @@ export function usePicks(id: FplEntryId | null, event: Gameweek | null, enabled 
   });
 }
 
-export function useEntryLive(id: FplEntryId | null, event: Gameweek | null, refetchInterval: number | false) {
+/** `poll`: the current GW's live window (`useLivePollInterval`), or `false` for a GW that is not live (past). */
+export function useEntryLive(id: FplEntryId | null, event: Gameweek | null, poll: LivePoll) {
   return useQuery({
     queryKey: id ? qk.entryLive(id, event) : ['fpl', 'live', 'none'],
     queryFn: id ? ({ signal }) => api.entryLive(id, event ?? undefined, { signal }) : skipToken,
-    refetchInterval: everyJittered(refetchInterval),
+    refetchInterval: livePoll(poll),
     refetchIntervalInBackground: false,
     staleTime: 15_000,
   });
@@ -382,11 +404,11 @@ export function useStandings(enabled: boolean) {
   return useInfiniteQuery(enabled ? o : { ...o, queryFn: skipToken });
 }
 
-export function useLiveLeague(refetchInterval: number, enabled: boolean) {
+export function useLiveLeague(poll: LivePoll, enabled: boolean) {
   const o = liveLeagueQuery();
   return useInfiniteQuery({
     ...(enabled ? o : { ...o, queryFn: skipToken }),
-    refetchInterval: everyJittered(refetchInterval),
+    refetchInterval: livePoll(poll),
     refetchIntervalInBackground: false,
   });
 }
@@ -403,23 +425,29 @@ export function useLeaguePosition(enabled: boolean) {
   });
 }
 
-export function useCaptainBattle(refetchInterval: number) {
+export function useCaptainBattle(poll: LivePoll) {
   return useQuery({
     queryKey: qk.captainBattle,
     queryFn: ({ signal }) => api.captainBattle({ signal }),
-    refetchInterval: everyJittered(refetchInterval),
+    refetchInterval: livePoll(poll),
     refetchIntervalInBackground: false,
     staleTime: 15_000,
   });
 }
 
-/** A roundup still being built is re-checked every minute; a pending GW every few minutes; a ready one never. */
+/**
+ * A roundup still being built is re-checked every minute (while the screen is open, the app in the foreground and
+ * the user around); a pending or ready one never — it refreshes on mount / focus / pull-to-refresh.
+ */
 export const ROUNDUP_BUILDING_POLL_MS = 60_000;
 
-function roundupPoll(data: GameweekRoundup | undefined): number | false {
-  if (data?.status === 'building') return jittered(ROUNDUP_BUILDING_POLL_MS);
-  if (data?.status === 'pending') return jittered(IDLE_POLL_MS);
-  return false;
+export function roundupPollMs(
+  data: Pick<GameweekRoundup, 'status'> | undefined,
+  lastAt: number,
+  now: number,
+  away = false,
+): number | false {
+  return data?.status === 'building' && !away ? dueIn(ROUNDUP_BUILDING_POLL_MS, lastAt, now) : false;
 }
 
 /**
@@ -439,7 +467,10 @@ export function useLeagueRoundup(event: Gameweek | null, enabled: boolean) {
     placeholderData: keepPreviousData,
     // An official GW's roundup doesn't change once built; pending / building ones are re-checked.
     staleTime: (q) => (q.state.data?.status === 'ready' ? 10 * 60_000 : 30_000),
-    refetchInterval: (q) => roundupPoll(q.state.data),
+    refetchInterval: (q) => {
+      const now = Date.now();
+      return roundupPollMs(q.state.data, lastFetchAt(q), now, userAway(now));
+    },
     refetchIntervalInBackground: false,
   });
 }
@@ -460,40 +491,6 @@ export function useUpdateMe() {
   });
 }
 
-// ---------- admin ----------
-
-export function useAdminSettings(enabled: boolean) {
-  return useQuery({
-    queryKey: qk.adminSettings,
-    queryFn: ({ signal }) => api.admin.settings({ signal }),
-    enabled,
-  });
-}
-
-export function useSaveAdminSettings() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: AdminSettings) => api.admin.saveSettings(body),
-    onSuccess: (s) => {
-      qc.setQueryData(qk.adminSettings, s);
-      void qc.invalidateQueries({ queryKey: qk.config });
-      void qc.invalidateQueries({ queryKey: ['league'] });
-    },
-  });
-}
-
-export function useAdmins(enabled: boolean) {
-  return useQuery({ queryKey: qk.admins, queryFn: ({ signal }) => api.admin.admins({ signal }), enabled });
-}
-
-export function useCreateAdmin() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: CreateAdminBody) => api.admin.createAdmin(body),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.admins }),
-  });
-}
-
 // ---------- news ----------
 
 /** The feed: cursor-paginated, newest first. Refetches on focus; the "new posts" pill uses `useNewsHead`. */
@@ -507,7 +504,7 @@ export function useNewsHead(enabled: boolean, filter: NewsFilter | null = null) 
     queryKey: qk.newsHead(filter),
     queryFn: ({ signal }) => api.news(undefined, 5, { signal }, filter),
     enabled,
-    refetchInterval: () => jittered(NEWS_HEAD_POLL_MS),
+    refetchInterval: backgroundPoll(NEWS_HEAD_POLL_MS),
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     staleTime: 0,
@@ -522,7 +519,7 @@ export function useNewsFilters() {
 export function useStories() {
   return useQuery({
     ...storiesQuery(),
-    refetchInterval: () => jittered(STORIES_POLL_MS),
+    refetchInterval: backgroundPoll(STORIES_POLL_MS),
     refetchIntervalInBackground: false,
   });
 }
@@ -551,22 +548,6 @@ export function useHideNews() {
       void qc.invalidateQueries({ queryKey: ['news'] });
       void qc.invalidateQueries({ queryKey: qk.hiddenNews });
     },
-  });
-}
-
-export function usePostNews() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: AdminNewsBody) => api.admin.postNews(body),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['news'] }),
-  });
-}
-
-export function useAdminPush() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: AdminPushBody) => api.admin.push(body),
-    onSettled: () => void qc.invalidateQueries({ queryKey: qk.pushHealth }),
   });
 }
 
@@ -599,49 +580,6 @@ export function useSaveNotificationPrefs() {
   });
 }
 
-// ---------- admin: integrations ----------
-
-export function useIntegrations(enabled: boolean) {
-  return useQuery({
-    queryKey: qk.integrations,
-    queryFn: ({ signal }) => api.admin.integrations({ signal }),
-    enabled,
-    staleTime: 15_000,
-  });
-}
-
-function replaceIntegration(list: IntegrationList | undefined, next: IntegrationStatus) {
-  if (!list) return list;
-  return { integrations: list.integrations.map((i) => (i.id === next.id ? next : i)) };
-}
-
-export function useUpdateIntegration(id: IntegrationId) {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: IntegrationUpdateBody) => api.admin.updateIntegration(id, body),
-    onSuccess: (s) => qc.setQueryData<IntegrationList>(qk.integrations, (l) => replaceIntegration(l, s)),
-  });
-}
-
-export function useSyncIntegration(id: IntegrationId) {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: () => api.admin.syncIntegration(id),
-    onSuccess: (s) => {
-      qc.setQueryData<IntegrationList>(qk.integrations, (l) => replaceIntegration(l, s));
-      void qc.invalidateQueries({ queryKey: ['news'] });
-    },
-  });
-}
-
-export function useDisconnectInstagram() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: () => api.admin.disconnectInstagram(),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.integrations }),
-  });
-}
-
 // ---------- community ----------
 
 type FeedData = InfiniteData<CommunityPage, string | undefined>;
@@ -659,7 +597,7 @@ export function useCommunityHead(enabled: boolean) {
     queryKey: qk.communityHead,
     queryFn: ({ signal }) => api.community.posts({ limit: 5 }, { signal }),
     enabled,
-    refetchInterval: () => jittered(COMMUNITY_HEAD_POLL_MS),
+    refetchInterval: backgroundPoll(COMMUNITY_HEAD_POLL_MS),
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     staleTime: 0,
@@ -688,7 +626,7 @@ export function useComments(postId: PostId | null) {
 }
 
 /** Applies `fn` to the post wherever it is cached (every feed page + the single-post query). */
-function patchPost(qc: QC, id: PostId, fn: (p: CommunityPost) => CommunityPost | null) {
+export function patchPost(qc: QC, id: PostId, fn: (p: CommunityPost) => CommunityPost | null) {
   qc.setQueriesData<FeedData>({ queryKey: qk.communityFeeds }, (data) =>
     data
       ? {
@@ -842,140 +780,6 @@ export function useReport() {
   });
 }
 
-// ---------- admin: moderation ----------
-
-export function useAdminReports(enabled: boolean) {
-  return useQuery({
-    queryKey: qk.adminReports,
-    queryFn: ({ signal }) => api.admin.reports({ signal }),
-    enabled,
-    staleTime: 15_000,
-  });
-}
-
-export function useResolveReport() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ group, action }: { group: ReportGroup; action: ResolveAction }) =>
-      api.admin.resolveReport(group.targetId, action),
-    onSuccess: (_v, { group, action }) => {
-      qc.setQueryData<ReportGroup[]>(qk.adminReports, (list) =>
-        list?.filter((g) => g.targetId !== group.targetId),
-      );
-      if (action === 'remove') {
-        if (group.target.kind === 'post') {
-          patchPost(qc, group.target.post.id, () => null);
-          qc.removeQueries({ queryKey: qk.post(group.target.post.id) });
-        } else {
-          void qc.invalidateQueries({ queryKey: qk.comments(group.target.comment.postId) });
-          void qc.invalidateQueries({ queryKey: qk.post(group.target.comment.postId) });
-        }
-        void qc.invalidateQueries({ queryKey: qk.community });
-      }
-    },
-  });
-}
-
-export function useAdminUsers(query: string, enabled: boolean) {
-  return useQuery({
-    queryKey: qk.adminUsers(query),
-    queryFn: ({ signal }) => api.admin.users(query, { signal }),
-    enabled,
-    staleTime: 15_000,
-    placeholderData: keepPreviousData,
-  });
-}
-
-export function useSetUserEmail() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ id, email }: { id: UserId; email: string | null }) =>
-      api.admin.setUserEmail(id, { email }),
-    onSuccess: (_v, { id, email }) => {
-      qc.setQueriesData<AdminUser[]>({ queryKey: ['admin', 'users'] }, (list) =>
-        list?.map((u) => (u.id === id ? { ...u, email } : u)),
-      );
-      void qc.invalidateQueries({ queryKey: ['admin', 'users'] });
-    },
-  });
-}
-
-export function useBanUser() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ id, reason }: { id: UserId; reason: string | null }) =>
-      reason === null ? api.admin.unban(id) : api.admin.ban(id, reason),
-    onSuccess: (_v, { id, reason }) => {
-      qc.setQueriesData<AdminUser[]>({ queryKey: ['admin', 'users'] }, (list) =>
-        list?.map((u) =>
-          u.id === id
-            ? { ...u, bannedAt: reason === null ? null : new Date().toISOString(), banReason: reason }
-            : u,
-        ),
-      );
-      void qc.invalidateQueries({ queryKey: ['admin', 'users'] });
-    },
-  });
-}
-
-export function useHiddenNews(enabled: boolean) {
-  return useQuery({
-    queryKey: qk.hiddenNews,
-    queryFn: ({ signal }) => api.admin.hiddenNews({ signal }),
-    enabled,
-    staleTime: 15_000,
-  });
-}
-
-export function useRestoreNews() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (id: NewsItemId) => api.admin.restoreNews(id),
-    onSuccess: (_v, id) => {
-      qc.setQueryData<HiddenNewsList>(qk.hiddenNews, (l) =>
-        l ? { items: l.items.filter((h) => h.item.id !== id) } : l,
-      );
-      void qc.invalidateQueries({ queryKey: ['news'] });
-    },
-  });
-}
-
-// ---------- Phase 4: live updates (broadcast) + admin account ----------
-
-export function useBroadcastTargets(enabled: boolean) {
-  return useQuery({
-    queryKey: qk.broadcastTargets,
-    queryFn: ({ signal }) => api.admin.broadcastTargets({ signal }),
-    enabled,
-    // Availability changes rarely (keys set, first subscriber) — refresh when the admin comes back to the tab.
-    staleTime: 60_000,
-    refetchOnWindowFocus: true,
-  });
-}
-
-export function useBroadcastHistory(enabled: boolean) {
-  return useQuery({
-    queryKey: qk.broadcasts,
-    queryFn: ({ signal }) => api.admin.broadcasts({ signal }),
-    enabled,
-  });
-}
-
-export function useSendBroadcast() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: BroadcastBody) => api.admin.broadcast(body),
-    onSettled: () => {
-      void qc.invalidateQueries({ queryKey: qk.broadcasts });
-      void qc.invalidateQueries({ queryKey: ['news'] });
-    },
-  });
-}
-
-export function useChangePassword() {
-  return useMutation({ mutationFn: (body: ChangePasswordBody) => api.admin.changePassword(body) });
-}
-
 // ---------- blocking (App Store 1.2) ----------
 
 export function useBlocks(enabled: boolean) {
@@ -1023,27 +827,7 @@ export function useDeleteAccount() {
   return useMutation({ mutationFn: () => api.deleteAccount({ confirm: 'DELETE' }) });
 }
 
-// ---------- admin invites ----------
-
-export function useAdminInvites(enabled: boolean) {
-  return useQuery({ queryKey: qk.invites, queryFn: ({ signal }) => api.admin.invites({ signal }), enabled });
-}
-
-export function useCreateInvite() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (label: string) => api.admin.createInvite({ label }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.invites }),
-  });
-}
-
-export function useRevokeInvite() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (id: string) => api.admin.revokeInvite(id),
-    onSettled: () => void qc.invalidateQueries({ queryKey: qk.invites }),
-  });
-}
+// ---------- admin invites (redeemed from onboarding; the admin console hooks live in lib/adminQueries.ts) ----------
 
 export function useRedeemInvite() {
   const qc = useQueryClient();
@@ -1053,15 +837,5 @@ export function useRedeemInvite() {
       qc.setQueryData(qk.me, me);
       void qc.invalidateQueries({ queryKey: ['admin'] });
     },
-  });
-}
-
-/** Admin: push delivery health (subscribed devices by service + the latest batches). */
-export function useAdminPushHealth(enabled: boolean) {
-  return useQuery({
-    queryKey: qk.pushHealth,
-    queryFn: ({ signal }) => api.admin.pushHealth({ signal }),
-    enabled,
-    staleTime: 30_000,
   });
 }

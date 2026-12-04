@@ -9,7 +9,8 @@ import type { AddTesterResult, AssistantDraft, AssistantField } from '@/lib/assi
 import { fmt, useI18n } from '@/i18n';
 import { useSection } from '@/i18n/section';
 import { adminAssistant } from '@/i18n/sections/adminAssistant';
-import { useEntry, useSaveAdminSettings } from '@/lib/queries';
+import { useEntry } from '@/lib/queries';
+import { useSaveAdminSettings } from '@/lib/adminQueries';
 import { Collapsible, saveProblem } from '@/components/Collapsible';
 import { CheckIcon, ChatIcon, CloseIcon, EyeIcon } from '@/components/icons';
 import { Button, InlineError, Segmented, Spinner, TextField, cx, errorMessage } from '@/components/ui';

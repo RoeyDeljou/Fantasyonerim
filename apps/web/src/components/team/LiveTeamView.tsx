@@ -26,8 +26,8 @@ export function LiveTeamView({
   index: FplIndex;
 }) {
   const { t, f } = useI18n();
-  const { interval, isLive } = useLivePollInterval();
-  const live = useEntryLive(entryId, event, interval);
+  const { poll, isLive } = useLivePollInterval();
+  const live = useEntryLive(entryId, event, poll);
   const fixtures = useFixtures(event);
   const [selected, setSelected] = useState<LivePick | null>(null);
 

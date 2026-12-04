@@ -131,7 +131,7 @@ function Standings() {
   const standings = useStandings(leagueSet);
   const me = useMe();
   const fpl = useFplIndex();
-  const { interval } = useLivePollInterval();
+  const { poll } = useLivePollInterval();
   const qc = useQueryClient();
   const [entryParam, setEntryParam] = useQueryParam('entry');
   const selectedId = FplEntryIdSchema.safeParse(entryParam ?? undefined);
@@ -217,7 +217,7 @@ function Standings() {
         title={selected?.managerName ?? ''}
         event={fpl.index?.bootstrap.currentEvent ?? null}
         index={fpl.index}
-        liveInterval={interval}
+        liveInterval={poll}
         onClose={() => setEntryParam(null)}
       />
     </div>

@@ -19,7 +19,7 @@ import {
 import type { UpdateTrigger } from './appVersion';
 import { hasActiveDraft } from './drafts';
 import { isNativeShell } from './platform';
-import { onHidden, onResume } from './resume';
+import { lastInputAt, onHidden, onResume } from './resume';
 
 /**
  * Keeps an installed PWA on the latest deploy without a reinstall or a manual refresh (docs/DEPLOY.md → "How updates
@@ -62,7 +62,6 @@ function enabled(): boolean {
 let started = false;
 let pending: string | null = null;
 let afterDraft = false;
-let lastInteraction = Date.now();
 let lastCheck = 0;
 let settleTimer: number | null = null;
 
@@ -119,7 +118,7 @@ function consider(trigger: UpdateTrigger): void {
   const decision = decideUpdate({
     trigger,
     hasDraft: draft,
-    idleMs: Date.now() - lastInteraction,
+    idleMs: Date.now() - lastInputAt(),
     afterDraft,
   });
   if (decision === 'reload') {
@@ -189,14 +188,6 @@ async function check(trigger: UpdateTrigger, force = false): Promise<void> {
 export function startUpdateWatcher(): void {
   if (started || !enabled()) return;
   started = true;
-  const touch = () => {
-    lastInteraction = Date.now();
-  };
-  for (const type of ['pointerdown', 'keydown', 'input', 'wheel', 'touchmove'] as const) {
-    window.addEventListener(type, touch, { capture: true, passive: true });
-  }
-  // Capture: scroll events don't bubble, but this still sees the tab shell's inner scroller (lib/scroller.ts).
-  window.addEventListener('scroll', touch, { capture: true, passive: true });
 
   onResume(() => void check('resume'));
   // Going to the background with an update waiting and nothing typed: reload now, unseen.

@@ -11,9 +11,10 @@ import {
 } from '@fant/shared';
 import { request } from './api';
 import { isGuest } from './guest';
-import { jittered } from './jitter';
-import { needsResultPoll, RESULT_POLL_MS } from './captainVote';
-import { IDLE_POLL_MS, qk, useMe } from './queries';
+import { lastFetchAt } from './jitter';
+import { captainVotePollMs } from './captainVote';
+import { qk, useMe } from './queries';
+import { userAway } from './resume';
 
 /**
  * "My Community Captain" data. Lives outside api.ts / queries.ts so only the lazy chunks that use it (the Community
@@ -43,9 +44,12 @@ export function useCaptainVote(enabled = true) {
           ? ({ signal }) => request('GET', '/v1/community-captain', CommunityCaptainStateSchema, { signal })
           : skipToken,
       staleTime: 20_000,
-      // A locked vote the server hasn't tallied yet: look again every ~30 s. Otherwise slow (new voters, the
-      // window opening); a deadline passing on screen triggers its own refetch (screens/CaptainVote.tsx).
-      refetchInterval: (q) => jittered(needsResultPoll(q.state.data) ? RESULT_POLL_MS : IDLE_POLL_MS),
+      // DB-backed: ~30 s only in the vote's last minutes and while a locked vote waits for its tally; otherwise
+      // mount / focus / pull-to-refresh, and a deadline passing on screen refetches (screens/CaptainVote.tsx).
+      refetchInterval: (q) => {
+        const now = Date.now();
+        return captainVotePollMs(q.state.data, lastFetchAt(q), now, userAway(now));
+      },
       refetchIntervalInBackground: false,
     }),
   };
@@ -80,8 +84,11 @@ export function useAdminCaptainVote(event: Gameweek | null | 'skip') {
               signal,
               query: { event: event ?? undefined },
             }),
-    // Live tally while the vote is open.
-    refetchInterval: (q) => jittered(q.state.data?.status === 'open' ? 30_000 : IDLE_POLL_MS),
+    // Same cadence as the fans' screen (lib/captainVote.ts `captainVotePollMs`); the refresh button is always there.
+    refetchInterval: (q) => {
+      const now = Date.now();
+      return captainVotePollMs(q.state.data, lastFetchAt(q), now, userAway(now));
+    },
     refetchIntervalInBackground: false,
     staleTime: 10_000,
   });

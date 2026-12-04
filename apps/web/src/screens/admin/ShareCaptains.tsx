@@ -11,7 +11,7 @@ import { opponentText, opponentsOf } from '@/lib/captainVote';
 import { useCaptainVote } from '@/lib/captainVoteApi';
 import { effectiveShareMode, shareModeInfo, voteCaption } from '@/lib/shareMode';
 import type { ShareMode } from '@/lib/shareMode';
-import { IDLE_POLL_MS, useCaptainBattle, useFixtures } from '@/lib/queries';
+import { useCaptainBattle, useFixtures, useLivePollInterval } from '@/lib/queries';
 import type { FplIndex } from '@/lib/queries';
 import {
   SHARE_MAX_ROWS,
@@ -56,7 +56,7 @@ type Made = { url: string; blob: Blob } | { error: true } | null;
 function ShareBody({ index, startMode }: { index: FplIndex; startMode: ShareMode | undefined }) {
   const s = useSection(adminCaptainVote);
   const { t, f, locale } = useI18n();
-  const battle = useCaptainBattle(IDLE_POLL_MS);
+  const battle = useCaptainBattle(useLivePollInterval().poll);
   const event = battle.data?.event ?? null;
   const fixtures = useFixtures(event);
   const [made, setMade] = useState<Made>(null);

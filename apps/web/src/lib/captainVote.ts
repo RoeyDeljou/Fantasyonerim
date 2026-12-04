@@ -1,5 +1,6 @@
 import type { CommunityCaptainState, FplPlayerId, Player, PlTeam } from '@fant/shared';
 import type { Fixture } from '@fant/shared';
+import { MIN_POLL_DELAY_MS, dueIn } from './jitter';
 
 /**
  * Pure helpers of the "My Community Captain" vote (screens/CaptainVote.tsx, admin/CommunityCaptainCard.tsx): the
@@ -188,6 +189,36 @@ export function needsResultPoll(
   state: Pick<CommunityCaptainState, 'status' | 'result'> | undefined,
 ): boolean {
   return state?.status === 'locked' && (state.result === null || state.result.status === 'pending');
+}
+
+/** The vote is polled (~30 s) only in its last minutes… */
+export const VOTE_CLOSING_WINDOW_MS = 10 * 60_000;
+/** …and, once locked, while the server tallies — for this long after the deadline at most. */
+export const RESULT_POLL_WINDOW_MS = 30 * 60_000;
+/** A wake-up further off than this is not armed (the screen will have been reopened / refocused by then). */
+const MAX_WAKE_MS = 24 * 60 * 60_000;
+
+/**
+ * The vote's refetchInterval (fan screen and admin card; DB-backed, so as lazy as possible): ~30 s while it is open
+ * and the deadline is less than VOTE_CLOSING_WINDOW_MS away (one timer wakes the screen into that window), ~30 s
+ * while a locked vote waits for its tally (up to RESULT_POLL_WINDOW_MS after the deadline), otherwise never — the
+ * state refreshes on mount, focus, pull-to-refresh and when the deadline passes on screen. `away` = nobody has
+ * touched the app for a while (lib/resume.ts): no polling.
+ */
+export function captainVotePollMs(
+  state: Pick<CommunityCaptainState, 'status' | 'result' | 'deadline'> | undefined,
+  lastAt: number,
+  now: number,
+  away = false,
+): number | false {
+  if (!state || away || state.deadline === null) return false;
+  const deadline = Date.parse(state.deadline);
+  if (!Number.isFinite(deadline) || now - deadline > RESULT_POLL_WINDOW_MS) return false;
+  if (needsResultPoll(state)) return dueIn(RESULT_POLL_MS, lastAt, now);
+  if (state.status !== 'open') return false;
+  const wake = deadline - VOTE_CLOSING_WINDOW_MS - now;
+  if (wake <= 0) return dueIn(RESULT_POLL_MS, lastAt, now);
+  return wake > MAX_WAKE_MS ? false : Math.max(wake, MIN_POLL_DELAY_MS);
 }
 
 // ---------- time left ----------
