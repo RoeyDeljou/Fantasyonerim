@@ -87,7 +87,7 @@ describe('POST /v1/push/test', () => {
     expect(res.statusCode).toBe(200);
     expect(PushTestResultSchema.parse(res.json())).toEqual({ devices: 2, delivered: 2, gone: 0, failed: 0 });
     expect(push.sent.map((s) => s.endpoint).sort()).toEqual([APPLE(1), GOOGLE(1)].sort());
-    expect(push.sent[0]?.payload.title).toBe('🔔 התראת בדיקה'); // Hebrew default
+    expect(push.sent[0]?.payload.title).toBe('\u200F🔔 התראת בדיקה'); // Hebrew default
     expect(push.sent[0]?.options).toEqual({ ttlSec: 600, urgency: 'high' });
 
     await app.inject({

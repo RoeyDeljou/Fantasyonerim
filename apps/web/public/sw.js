@@ -194,19 +194,35 @@ function parsePayload(event) {
 
 const FALLBACK_TITLE = 'Fantasyonerim · פנטזיונרים';
 
+/**
+ * The notification's direction + language. Hebrew text is right-to-left with its English words (GW, FPL Lad, Alfie)
+ * read left-to-right inside it, so it must be shown with dir "rtl" — "auto" picks LTR whenever the text starts with
+ * an English word ("Alfie בחר…"), which flips the whole sentence. The server marks every Hebrew-locale line with a
+ * leading U+200F RLM (apps/api push/copy.ts), so: an explicit `dir` / `locale` (`lang`) in the payload, else a title or
+ * body that STARTS with U+200F = Hebrew (rtl); anything else keeps the browser's "auto" (an English notification that
+ * merely quotes a Hebrew title or name must not be flipped).
+ */
+function directionOf(data, title, body) {
+  const dir = data.dir === 'rtl' || data.dir === 'ltr' ? data.dir : null;
+  const loc = typeof data.locale === 'string' ? data.locale : typeof data.lang === 'string' ? data.lang : '';
+  const locale = /^he\b/i.test(loc) ? 'he' : /^en\b/i.test(loc) ? 'en' : null;
+  if (locale) return { dir: dir || (locale === 'he' ? 'rtl' : 'ltr'), lang: locale };
+  if (dir) return { dir, lang: dir === 'rtl' ? 'he' : 'en' };
+  if (/^\u200F/.test(title) || /^\u200F/.test(body)) return { dir: 'rtl', lang: 'he' };
+  return { dir: 'auto' };
+}
+
 function notificationFor(event) {
   const data = parsePayload(event);
   const title = str(data.title, 120) || FALLBACK_TITLE;
   const body = str(data.body, 400) || '';
   const tag = str(data.tag, 100);
-  const text = title + ' ' + body;
   const options = {
     body,
     icon: httpsUrl(data.icon) || DEFAULT_ICON,
     badge: BADGE,
-    // dir "auto" lets each notification follow its own text; lang is a hint for the TTS / font fallback.
-    dir: 'auto',
-    lang: /[֐-׿]/.test(text) ? 'he' : 'en',
+    // Server-marked Hebrew (leading U+200F) = rtl/he; anything else = "auto" (directionOf).
+    ...directionOf(data, title, body),
     data: { url: safeUrl(data.url) },
   };
   const image = httpsUrl(data.image);
@@ -227,13 +243,18 @@ self.addEventListener('push', (event) => {
   try {
     n = notificationFor(event);
   } catch {
-    n = { title: FALLBACK_TITLE, options: { body: '', icon: DEFAULT_ICON, data: { url: '/news/' } } };
+    n = {
+      title: FALLBACK_TITLE,
+      options: { body: '', icon: DEFAULT_ICON, dir: 'rtl', lang: 'he', data: { url: '/news/' } },
+    };
   }
   event.waitUntil(
     self.registration.showNotification(n.title, n.options).catch(() =>
       self.registration.showNotification(n.title, {
         body: n.options.body || '',
         icon: DEFAULT_ICON,
+        dir: n.options.dir || 'auto',
+        lang: n.options.lang || 'he',
         data: { url: (n.options.data && n.options.data.url) || '/news/' },
       }),
     ),

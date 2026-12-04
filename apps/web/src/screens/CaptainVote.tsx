@@ -473,7 +473,7 @@ function ResultCard({
                   {p?.webName ?? '?'}
                 </span>
                 <span className="text-sm text-muted">
-                  <bdi dir="ltr">{count(row.votes, s.votesOne, s.votesMany, f)}</bdi>
+                  <bdi>{count(row.votes, s.votesOne, s.votesMany, f)}</bdi>
                 </span>
               </span>
               <span aria-hidden="true" className="h-1.5 overflow-hidden rounded-full bg-surface-2">

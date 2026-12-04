@@ -226,6 +226,82 @@ describe('matching Alfie’s answer to a player', () => {
     });
     expect(matchCaptain(b, { name: 'Saka', club: 'ארסנל' })).toMatchObject({ player: { id: SAKA } });
   });
+
+  describe('first name + surname when FPL’s second name is the longer legal name', () => {
+    // Real 2026/27 bootstrap names.
+    const realBootstrap = (extra: [number, string, string, string, number][] = []) => {
+      const base = bootstrap();
+      const template = base.players.find((x) => x.id === SAKA);
+      const p = ([id, webName, firstName, secondName, teamId]: [number, string, string, string, number]) => ({
+        ...template,
+        id,
+        webName,
+        firstName,
+        secondName,
+        teamId,
+      });
+      return BootstrapSchema.parse({
+        ...base,
+        teams: [...base.teams, { id: 5, name: 'Man Utd', shortName: 'MUN', code: 1 }],
+        players: (
+          [
+            [20, 'B.Fernandes', 'Bruno', 'Borges Fernandes', 5],
+            [21, 'Cunha', 'Matheus', 'Santos Carneiro da Cunha', 5],
+            [22, 'Gabriel', 'Gabriel', 'dos Santos Magalhães', 1],
+            [23, 'Martinelli', 'Gabriel', 'Martinelli Silva', 1],
+            [24, 'Barnes', 'Harvey', 'Barnes', 2],
+            [25, 'Barnes', 'Ashley', 'Barnes', 3],
+            [26, 'Saka', 'Bukayo', 'Saka', 1],
+            ...extra,
+          ] satisfies [number, string, string, string, number][]
+        ).map(p),
+      });
+    };
+    const real = realBootstrap();
+    const id = (name: string, club: string | null) => {
+      const r = matchCaptain(real, { name, club });
+      return r.ok ? r.player.id : r.reason;
+    };
+
+    it('the QA failures now match', () => {
+      expect(id('Bruno Fernandes', 'MUN')).toBe(20);
+      expect(id('Matheus Cunha', 'MUN')).toBe(21);
+      expect(id('Gabriel Magalhães', 'ARS')).toBe(22);
+      expect(id('Gabriel Magalhaes', 'Arsenal')).toBe(22);
+      expect(id('Bruno B.Fernandes', 'MUN')).toBe(20);
+      expect(id('Matheus Carneiro', 'MUN')).toBe(21);
+    });
+
+    it('what worked still works', () => {
+      expect(id('Fernandes', 'MUN')).toBe(20);
+      expect(id('B.Fernandes', 'Man Utd')).toBe(20);
+      expect(id('Cunha', 'MUN')).toBe(21);
+      expect(id('Gabriel', 'ARS')).toBe(22);
+      expect(id('Harvey Barnes', 'NEW')).toBe(24);
+      expect(id('Barnes', 'NEW')).toBe(24);
+      expect(id('Bukayo Saka', 'ARS')).toBe(26);
+    });
+
+    it('two Gabriels at Arsenal: the web name / the surname decides, never a guess', () => {
+      expect(id('Gabriel', 'ARS')).toBe(22);
+      expect(id('Gabriel Martinelli', 'ARS')).toBe(23);
+      expect(id('Martinelli', 'ARS')).toBe(23);
+      // First name alone with a word in neither surname: no match rather than a wrong pick.
+      expect(id('Gabriel Jesus', 'ARS')).toBe('no_match');
+      // "Gabriel Santos": a word of the second name only → stage 6, one Gabriel has it.
+      expect(id('Gabriel Santos', 'ARS')).toBe(22);
+    });
+
+    it('first-name stages are club-filtered and fail on ambiguity', () => {
+      expect(id('Bruno Fernandes', 'ARS')).toBe('no_match');
+      expect(id('Gabriel Silva', null)).toBe(23);
+      const twins = realBootstrap([[27, 'G.Silva', 'Gabriel', 'Costa Silva', 1]]);
+      expect(matchCaptain(twins, { name: 'Gabriel Silva', club: 'ARS' })).toMatchObject({
+        ok: false,
+        reason: 'ambiguous',
+      });
+    });
+  });
 });
 
 describe('job fpl_lad_captain', () => {
@@ -255,7 +331,7 @@ describe('job fpl_lad_captain', () => {
     const [heMsg] = sentTo('https://push.test/he');
     const [enMsg] = sentTo('https://push.test/en');
     expect(heMsg?.payload).toMatchObject({
-      title: 'Alfie בחר את הקפטן שלו למחזור 12!',
+      title: '\u200Fאלפי בחר את הקפטן למחזור 12 !',
       url: '/live/?view=captains',
     });
     expect(enMsg?.payload).toMatchObject({
@@ -264,7 +340,7 @@ describe('job fpl_lad_captain', () => {
     });
     // Admins are users too: they get the fan push, but no failure push.
     expect(sentTo('https://push.test/admin').map((s) => s.payload.title)).toEqual([
-      'Alfie בחר את הקפטן שלו למחזור 12!',
+      '\u200Fאלפי בחר את הקפטן למחזור 12 !',
     ]);
     expect(he.user.id).not.toBe(en.user.id);
 
@@ -316,7 +392,7 @@ describe('job fpl_lad_captain', () => {
     const adminPushes = sentTo('https://push.test/admin');
     expect(adminPushes).toHaveLength(1);
     expect(adminPushes[0]?.payload).toMatchObject({
-      title: '⚠️ הקפטן של FPL Lad לא נבחר (מחזור 12)',
+      title: '\u200F⚠️ הקפטן של FPL Lad לא נבחר (מחזור 12)',
       url: '/admin/?card=battle',
     });
     // No fan push, nothing in the battle.

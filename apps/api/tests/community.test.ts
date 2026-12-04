@@ -506,7 +506,8 @@ describe('likes, comments and counters', () => {
       'https://push.test/author-phone',
     ]);
     const payload = push.sent[0]?.payload;
-    expect(payload?.title).toBe('💬 Noa הגיב/ה לפוסט שלך');
+    expect(payload?.title).toBe('\u200F💬 Noa הגיב/ה לפוסט שלך');
+    expect(payload?.body.startsWith('\u200F')).toBe(false); // an English comment keeps its own direction
     expect(payload?.body.length).toBeLessThanOrEqual(60);
     expect(payload?.body.endsWith('…')).toBe(true);
     expect(long.startsWith(payload?.body.slice(0, -1) ?? '')).toBe(true);

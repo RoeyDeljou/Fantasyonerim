@@ -375,7 +375,11 @@ describe('admin news + manual push', () => {
       payload: { title: 'גול!', body: 'סלאח כובש' },
     });
     expect(res.json()).toEqual({ recipients: 2, delivered: 1 });
-    expect(push.sent[0]?.payload).toMatchObject({ title: 'גול!', body: 'סלאח כובש', url: '/news/' });
+    expect(push.sent[0]?.payload).toMatchObject({
+      title: '\u200Fגול!',
+      body: '\u200Fסלאח כובש',
+      url: '/news/',
+    });
     expect((await prisma.pushSubscription.findMany()).map((s) => s.endpoint)).toEqual([
       'https://push.test/a',
     ]);
@@ -428,7 +432,7 @@ describe('deadline reminders', () => {
     expect(push.sent).toHaveLength(2);
     const byEndpoint = new Map(push.sent.map((s) => [s.endpoint, s]));
     expect(byEndpoint.get(`https://push.test/${he.user.id}`)?.payload).toMatchObject({
-      title: '⏰ הדדליין של מחזור 10 בעוד שעתיים!',
+      title: '\u200F⏰ הדדליין של מחזור 10 בעוד שעתיים!',
       url: '/my-team/',
       tag: 'deadline-10',
     });
@@ -456,7 +460,7 @@ describe('deadline reminders', () => {
     // 24 h reminder due 20 min ago → still sent.
     setEvents([gw(11, new Date(clock.now().getTime() + 24 * HOUR - 20 * MIN))]);
     await app.jobs.run('deadline_reminders', { force: true });
-    expect(push.sent.map((s) => s.payload.title)).toEqual(['⏰ הדדליין של מחזור 11 בעוד יום!']);
+    expect(push.sent.map((s) => s.payload.title)).toEqual(['\u200F⏰ הדדליין של מחזור 11 בעוד יום!']);
   });
 
   it('formats offsets in both languages', () => {
@@ -502,7 +506,7 @@ describe('gameweek summary', () => {
 
     await app.jobs.run('gameweek_summary', { force: true });
     await app.jobs.run('gameweek_summary', { force: true });
-    expect(push.sent.map((s) => s.payload.title)).toEqual(["מחזור 9 הסתיים: 62 נק' · דירוג 120,345"]);
+    expect(push.sent.map((s) => s.payload.title)).toEqual(["\u200Fמחזור 9 הסתיים: 62 נק' · דירוג 120,345"]);
     expect(fpl.calls.filter((c) => c.startsWith('getEntryPicks'))).toEqual(['getEntryPicks:51:9']);
   });
 

@@ -1,7 +1,11 @@
 'use client';
 
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { AdminFplLadCaptainSchema } from '@fant/shared';
 import type {
+  AdminFplLadCaptain,
+  AdminFplLadCaptainAskBody,
+  AdminFplLadCaptainUpdateBody,
   AdminNewsBody,
   AdminPushBody,
   AdminSettings,
@@ -17,7 +21,7 @@ import type {
   ReportGroup,
   UserId,
 } from '@fant/shared';
-import { api } from './api';
+import { api, request } from './api';
 import type { CreateAdminBody, ResolveAction } from './api';
 import { patchPost, qk } from './queries';
 
@@ -272,5 +276,44 @@ export function useAdminPushHealth(enabled: boolean) {
     queryFn: ({ signal }) => api.admin.pushHealth({ signal }),
     enabled,
     staleTime: 30_000,
+  });
+}
+
+/** Admin → Settings → Ask Alfie → "Alfie's captain pick (automatic)". Key kept here (not in qk): admin chunk only. */
+const FPL_LAD_CAPTAIN_KEY = ['admin', 'fpl-lad-captain'] as const;
+const FPL_LAD_CAPTAIN_PATH = '/v1/admin/fpl-lad-captain';
+
+export function useFplLadCaptain(enabled: boolean) {
+  return useQuery({
+    queryKey: FPL_LAD_CAPTAIN_KEY,
+    queryFn: ({ signal }) => request('GET', FPL_LAD_CAPTAIN_PATH, AdminFplLadCaptainSchema, { signal }),
+    enabled,
+    // The job may pick between visits: refresh when the admin comes back to the tab.
+    staleTime: 30_000,
+    refetchOnWindowFocus: true,
+  });
+}
+
+export function useSaveFplLadCaptain() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: AdminFplLadCaptainUpdateBody) =>
+      request('PUT', FPL_LAD_CAPTAIN_PATH, AdminFplLadCaptainSchema, { body }),
+    onSuccess: (d) => qc.setQueryData<AdminFplLadCaptain>(FPL_LAD_CAPTAIN_KEY, d),
+  });
+}
+
+/** "Ask now" (one FPL Lad credit; can take ~5–20 s). 409 = no gameweek ahead. */
+export function useAskFplLadCaptain() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: AdminFplLadCaptainAskBody) =>
+      request('POST', `${FPL_LAD_CAPTAIN_PATH}/ask`, AdminFplLadCaptainSchema, { body }),
+    onSuccess: (d) => {
+      qc.setQueryData<AdminFplLadCaptain>(FPL_LAD_CAPTAIN_KEY, d);
+      // A pick changes the battle's FPL Lad row.
+      void qc.invalidateQueries({ queryKey: qk.adminCaptainBattle });
+      void qc.invalidateQueries({ queryKey: qk.captainBattle });
+    },
   });
 }

@@ -11,6 +11,10 @@ import type { Bootstrap, Player, PlTeam } from '@fant/shared';
  *  2. first + second name ("Harvey Barnes")
  *  3. second name ("Barnes")
  *  4. the web name without its initial / the last word of the second name ("Fernandes")
+ *  5. first name + (last word of the second name | web name with or without its initial): "Bruno Fernandes"
+ *     (second name "Borges Fernandes", web "B.Fernandes"), "Gabriel Martinelli" (web "Martinelli")
+ *  6. first name + a word of the second name equal to the answer's last word: "Matheus Carneiro"
+ * Stages 5–6 need the answer to start with the player's first name (or its first word: "Pape Sarr").
  */
 
 /** Letters NFD doesn't decompose. */
@@ -102,6 +106,18 @@ export function matchCaptain(
       const web = normalizeName(p.webName).replace(/^\p{L} /u, '');
       return web === name || lastWord(normalizeName(p.secondName)) === name;
     },
+    (p) => {
+      const rest = afterFirstName(p, name);
+      if (rest === null) return false;
+      const web = normalizeName(p.webName);
+      return (
+        rest === lastWord(normalizeName(p.secondName)) || rest === web || rest === web.replace(/^\p{L} /u, '')
+      );
+    },
+    (p) => {
+      const rest = afterFirstName(p, name);
+      return rest !== null && normalizeName(p.secondName).split(' ').includes(lastWord(rest));
+    },
   ];
   for (const stage of stages) {
     const candidates = pool.filter(stage);
@@ -109,4 +125,17 @@ export function matchCaptain(
     if (candidates.length > 1) return { ok: false, reason: 'ambiguous', candidates };
   }
   return { ok: false, reason: 'no_match', candidates: [] };
+}
+
+/** The answer with the player's first name (or its first word) removed from the front; null if it doesn't start so. */
+function afterFirstName(p: Player, name: string): string | null {
+  const first = normalizeName(p.firstName);
+  if (first === '') return null;
+  for (const prefix of new Set([first, first.split(' ')[0] ?? first])) {
+    if (name.startsWith(`${prefix} `)) {
+      const rest = name.slice(prefix.length + 1).trim();
+      if (rest !== '') return rest;
+    }
+  }
+  return null;
 }

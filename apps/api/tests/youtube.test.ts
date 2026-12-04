@@ -157,7 +157,10 @@ describe('youtube job', () => {
     fakes.youtube.next = result([...fakes.youtube.next.items, yt(NEW_ID, 'short', 'שורט חדש', ago(60_000))]);
     await run('youtube');
     expect(push.sent).toHaveLength(1);
-    expect(push.sent[0]?.payload).toMatchObject({ title: '▶️ שורט חדש ביוטיוב', body: 'שורט חדש' });
+    expect(push.sent[0]?.payload).toMatchObject({
+      title: '\u200F▶️ שורט חדש ביוטיוב',
+      body: '\u200Fשורט חדש',
+    });
     await run('youtube');
     expect(push.sent).toHaveLength(1);
   });

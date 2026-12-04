@@ -272,10 +272,10 @@ describe('targets', () => {
     ]);
     const sent = push.sent[0];
     expect(sent?.options).toEqual({ ttlSec: LIVE_PUSH_TTL_SEC, urgency: 'high' });
-    expect(sent?.payload.title).toBe('פנטזיונרים');
+    expect(sent?.payload.title).toBe('\u200Fפנטזיונרים');
     expect(sent?.payload.url).toBe('/news/');
     expect(sent?.payload.tag).toBe(`live-${r.id}`);
-    expect(sent?.payload.body.length).toBeLessThanOrEqual(BROADCAST_SNIPPET_CHARS);
+    expect(sent?.payload.body.replace(/^\u200F/, '').length).toBeLessThanOrEqual(BROADCAST_SNIPPET_CHARS);
     expect(sent?.payload.body.endsWith('…')).toBe(true);
     expect(resultOf(r, 'push')).toEqual({
       target: 'push',
@@ -302,8 +302,8 @@ describe('targets', () => {
     expect(new Set(push.sent.map((s) => s.endpoint)).size).toBe(2);
     for (const s of push.sent) {
       expect(s.payload.url).toBe(itemUrl);
-      expect(s.payload.title).toBe('גול!');
-      expect(s.payload.body).toBe('האלאנד 1–0');
+      expect(s.payload.title).toBe('\u200Fגול!');
+      expect(s.payload.body).toBe('\u200Fהאלאנד 1–0');
     }
     // The regular news push never claimed the item.
     const keys = await prisma.notificationLog.findMany({ select: { key: true } });

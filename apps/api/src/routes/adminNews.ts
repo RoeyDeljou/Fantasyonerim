@@ -15,6 +15,7 @@ import { pushNewNewsItems, PUSH_ICON } from '../news/pushNews.js';
 import { createAdminUpdate } from '../news/adminUpdate.js';
 import { toNewsItem } from '../news/serialize.js';
 import { notify } from '../push/notify.js';
+import { rtl } from '../push/copy.js';
 import { parseInput, serialize } from '../validate.js';
 
 const ParamsSchema = z.object({ id: NewsItemIdSchema });
@@ -104,8 +105,9 @@ export function adminNewsRoutes(app: FastifyInstance, ctx: AppContext, auth: Aut
         pref: null,
         options: { ttlSec: 24 * 3600, urgency: 'high' },
         build: () => ({
-          title: body.title,
-          body: body.body,
+          // Admin text is the same for everyone: Hebrew is RTL-marked like the generated copy.
+          title: rtl(body.title),
+          body: rtl(body.body),
           url: body.url,
           tag: null,
           icon: PUSH_ICON,

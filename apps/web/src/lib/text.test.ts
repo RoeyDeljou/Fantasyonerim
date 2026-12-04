@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { initials } from './text';
+import { initials, isolate } from './text';
 
 describe('initials', () => {
   it('takes the first letters of the first and last word', () => {
@@ -18,5 +18,11 @@ describe('initials', () => {
   it('pairs from one word only when asked', () => {
     expect(initials('Liverpool', { pairFromOneWord: true })).toBe('LI');
     expect(initials('Liverpool')).toBe('L');
+  });
+});
+
+describe('isolate', () => {
+  it('wraps the text in FSI…PDI', () => {
+    expect(isolate('Haaland (MCI)')).toBe('\u2068Haaland (MCI)\u2069');
   });
 });

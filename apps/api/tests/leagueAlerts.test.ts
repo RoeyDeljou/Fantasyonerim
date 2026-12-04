@@ -165,8 +165,8 @@ describe('gameweek summary with league moments', () => {
       return first.payload;
     };
     expect(one(101)).toMatchObject({
-      title: '👑 מלך המחזור בליגה! 80 נק׳',
-      body: "🥇 עדיין במקום הראשון בליגה\nמחזור 9 הסתיים: 80 נק' · דירוג 100,101",
+      title: '\u200F👑 מלך המחזור בליגה! 80 נק׳',
+      body: "\u200F🥇 עדיין במקום הראשון בליגה\n\u200Fמחזור 9 הסתיים: 80 נק' · דירוג 100,101",
       url: '/table/',
       tag: 'gw-summary-9',
     });
@@ -177,24 +177,27 @@ describe('gameweek summary with league moments', () => {
     });
     // Ties share top scorer.
     expect(one(103)).toMatchObject({
-      title: '👑 מלך המחזור בליגה! 80 נק׳',
-      body: "מחזור 9 הסתיים: 80 נק' · דירוג 100,103",
+      title: '\u200F👑 מלך המחזור בליגה! 80 נק׳',
+      body: "\u200Fמחזור 9 הסתיים: 80 נק' · דירוג 100,103",
     });
     // New member (lastRank 0): plain summary.
-    expect(one(104)).toMatchObject({ title: "מחזור 9 הסתיים: 30 נק' · דירוג 100,104", url: '/my-team/' });
+    expect(one(104)).toMatchObject({
+      title: "\u200Fמחזור 9 הסתיים: 30 נק' · דירוג 100,104",
+      url: '/my-team/',
+    });
     // fpl off + league on: the league highlight only.
     expect(one(105)).toMatchObject({
-      title: '🏅 נכנסת לשלושת הראשונים בליגה!',
-      body: 'לחצו לטבלת הליגה',
+      title: '\u200F🏅 נכנסת לשלושת הראשונים בליגה!',
+      body: '\u200Fלחצו לטבלת הליגה',
       url: '/table/',
     });
     // league off: exactly today's summary.
     expect(one(106)).toMatchObject({
-      title: "מחזור 9 הסתיים: 50 נק' · דירוג 100,106",
-      body: 'לחצו לפרטי הקבוצה שלכם',
+      title: "\u200Fמחזור 9 הסתיים: 50 נק' · דירוג 100,106",
+      body: '\u200Fלחצו לפרטי הקבוצה שלכם',
       url: '/my-team/',
     });
-    expect(one(107)).toMatchObject({ title: "מחזור 9 הסתיים: 40 נק' · דירוג 100,107" });
+    expect(one(107)).toMatchObject({ title: "\u200Fמחזור 9 הסתיים: 40 נק' · דירוג 100,107" });
     expect(sentTo(108)).toHaveLength(0);
     expect(fpl.calls.filter((c) => c.startsWith('getLeagueStandings'))).toEqual([
       `getLeagueStandings:${LEAGUE}:1`,
@@ -212,7 +215,7 @@ describe('gameweek summary with league moments', () => {
     summaryPicks(201, 70, 5000);
     fpl.leagues.clear(); // the league read fails
     await app.jobs.run('gameweek_summary', { force: true });
-    expect(push.sent.map((s) => s.payload.title)).toEqual(["מחזור 9 הסתיים: 70 נק' · דירוג 5,000"]);
+    expect(push.sent.map((s) => s.payload.title)).toEqual(["\u200Fמחזור 9 הסתיים: 70 נק' · דירוג 5,000"]);
     expect(push.sent[0]?.payload.url).toBe('/my-team/');
   });
 
@@ -279,7 +282,7 @@ describe('live alerts: captain returns', () => {
     const sent = await runLive();
     expect(sent.map((s) => [s.endpoint, s.payload.title, s.payload.tag])).toEqual(
       expect.arrayContaining([
-        ['https://push.test/401', '⚽ הקפטן שלך Salah כבש!', 'live-9-cap-1-g2'],
+        ['https://push.test/401', '\u200F⚽ הקפטן שלך Salah כבש!', 'live-9-cap-1-g2'],
         ['https://push.test/402', '⚽ Your captain Salah scored!', 'live-9-cap-1-g2'],
       ]),
     );
@@ -295,7 +298,7 @@ describe('live alerts: captain returns', () => {
       'live-9-cap-1-g4',
       'live-9-cap-1-a1',
     ]);
-    expect(burst[2]?.payload.title).toBe('🅰️ הקפטן שלך Salah בישל!');
+    expect(burst[2]?.payload.title).toBe('\u200F🅰️ הקפטן שלך Salah בישל!');
   });
 
   it('uses the effective captain (vice when the captain did not play; triple captain alike)', async () => {
@@ -309,8 +312,8 @@ describe('live alerts: captain returns', () => {
     // Salah (the benched captain) scoring would not matter; Haaland and Palmer do.
     const sent = await runLive();
     expect(sent.map((s) => s.payload.title).sort()).toEqual([
-      '⚽ הקפטן שלך Haaland כבש!',
-      '⚽ הקפטן שלך Palmer כבש!',
+      '\u200F⚽ הקפטן שלך Haaland כבש!',
+      '\u200F⚽ הקפטן שלך Palmer כבש!',
     ]);
   });
 
@@ -430,14 +433,14 @@ describe('live alerts: live league', () => {
     liveTable({ 611: 14 }, { 611: 20 });
     const sent = await runLive();
     expect(sent.map((s) => [s.payload.title, s.payload.tag])).toEqual([
-      ['🚀 קפצת 6 מקומות בטבלה החיה — עכשיו במקום 14', 'live-9-jump-1'],
+      ['\u200F🚀 קפצת 6 מקומות בטבלה החיה — עכשיו במקום 14', 'live-9-jump-1'],
     ]);
     liveTable({ 611: 8 }, { 611: 20 });
     expect(await runLive()).toHaveLength(0); // within 2 h of the last jump
     clock.advance(2 * HOUR);
     liveTable({ 611: 7 }, { 611: 20 });
     expect((await runLive()).map((s) => s.payload.title)).toEqual([
-      '🚀 קפצת 7 מקומות בטבלה החיה — עכשיו במקום 7',
+      '\u200F🚀 קפצת 7 מקומות בטבלה החיה — עכשיו במקום 7',
     ]);
     // Falling back never alerts.
     clock.advance(2 * HOUR);

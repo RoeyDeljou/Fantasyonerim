@@ -6659,7 +6659,8 @@ async function alfieJourneys(browser, userPage) {
           await launcher(p).waitFor();
           await launcher(p).getByText('Ask Alfie').waitFor();
           const label = await launcher(p).getAttribute('aria-label');
-          assert(label === 'Ask Alfie – עוזר ה-AI של FPL Lad', `${c.what}: aria-label ${label}`);
+          // Hebrew that starts with an English word carries a leading RLM (owner's bidi rule).
+          assert(label === '\u200FAsk Alfie – אלפי, עוזר ה-AI של FPL Lad', `${c.what}: aria-label ${label}`);
         } else await assertNoLauncher(p, c.what);
         await ctx.close();
       }
@@ -7167,7 +7168,7 @@ async function alfieJourneys(browser, userPage) {
       watch(p, 'alfie-admin');
       await p.goto(`${WEB}/admin/`);
       const card = await openCard(p, 'settings.assistant');
-      await card.getByTestId('alfie-status').getByText('פעיל: Alfie נפתח ב-').waitFor();
+      await card.getByTestId('alfie-status').getByText('פעיל: אלפי נפתח ב-').waitFor();
       assert(
         (await card.getByTestId('alfie-status').getAttribute('data-mode')) === 'panel',
         'status: in-app panel',
@@ -7286,6 +7287,275 @@ async function alfieJourneys(browser, userPage) {
         `saved empty testers: ${JSON.stringify(puts[1].assistant.testerEntryIds)}`,
       );
       await ctx.close();
+    },
+  );
+
+  await step(
+    "Admin → Settings → Ask Alfie → Alfie's captain pick: status, on/off (PUT), ask now with a confirm (POST, notify false/true), 409, Team ID",
+    async () => {
+      const boot = await (await globalThis.fetch(`${API}/v1/fpl/bootstrap`)).json();
+      const player = boot.players.find((pl) => boot.teams.some((tm) => tm.id === pl.teamId));
+      const team = boot.teams.find((tm) => tm.id === player.teamId);
+      const nextAskAt = new Date(Date.now() + 2 * 86_400_000).toISOString();
+      // The card's "DD.MM HH:mm" in Israel time (lib/fplLadCaptain.ts shortDateTime).
+      const short = (iso) => {
+        const parts = Object.fromEntries(
+          new Intl.DateTimeFormat('en-GB', {
+            day: '2-digit',
+            month: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            hourCycle: 'h23',
+            timeZone: 'Asia/Jerusalem',
+          })
+            .formatToParts(new Date(iso))
+            .map((x) => [x.type, x.value]),
+        );
+        return `${parts.day}.${parts.month} ${parts.hour}:${parts.minute}`;
+      };
+      const askedAt = new Date(Date.now() - 3600_000).toISOString();
+      const failedRun = {
+        event: 14,
+        status: 'failed',
+        askedAt,
+        answer: 'Hard to call this week: Haaland or Salah, both have great fixtures.',
+        playerId: null,
+        playerName: null,
+        creditsBalance: 17,
+        attempts: 3,
+        error: 'Ambiguous answer: 2 players matched',
+      };
+      const C = {
+        state: { enabled: true, teamId: 28060, hasGuestToken: true, lastRun: failedRun, nextAskAt },
+        puts: [],
+        posts: [],
+        askNext: [],
+      };
+      const { ctx } = await alfieContext(browser, { assistant: alfieConfig(), token: adminToken });
+      await ctx.route(
+        (u) => u.origin === API && u.pathname === '/v1/admin/fpl-lad-captain',
+        async (r) => {
+          if (r.request().method() === 'PUT') {
+            const body = JSON.parse(r.request().postData() ?? '{}');
+            C.puts.push(body);
+            C.state = { ...C.state, ...body, nextAskAt: body.enabled ? nextAskAt : null };
+          }
+          await r.fulfill(json(C.state));
+        },
+      );
+      await ctx.route(
+        (u) => u.origin === API && u.pathname === '/v1/admin/fpl-lad-captain/ask',
+        async (r) => {
+          C.posts.push(JSON.parse(r.request().postData() ?? '{}'));
+          await sleep(400); // Alfie takes a while: the confirm shows "asking…"
+          const next = C.askNext.shift();
+          if (next === 409)
+            return r.fulfill(
+              json({ error: { code: 'conflict', message: 'No gameweek ahead to ask about' } }, 409),
+            );
+          C.state = { ...C.state, lastRun: next };
+          await r.fulfill(json(C.state));
+        },
+      );
+      const p = await ctx.newPage();
+      watch(p, 'alfie-captain');
+      await p.goto(`${WEB}/admin/`);
+      const card = await openCard(p, 'settings.assistant');
+      const sec = card.getByTestId('alfie-captain');
+      await sec.getByText('הקפטן של אלפי (אוטומטי)').waitFor();
+      // Status: next ask in local (Israel) time, the failed run with answer, credits, attempts and the error.
+      const next = sec.getByTestId('alfie-captain-next');
+      await next.getByText(`ישאל ב־${short(nextAskAt)}`).waitFor();
+      const run = sec.getByTestId('alfie-captain-run');
+      assert((await run.getAttribute('data-status')) === 'failed', 'failed run');
+      await run.getByText('הריצה האחרונה: מחזור 14').waitFor();
+      await run.getByText('נכשל', { exact: true }).waitFor();
+      await run.getByText(failedRun.answer).waitFor();
+      await run.getByText('לא זוהה שחקן').waitFor();
+      await run.getByText('קרדיטים שנותרו: 17').waitFor();
+      await run.getByText('ניסיונות: 3').waitFor();
+      await run.getByText(`נשאל ב־${short(askedAt)}`).waitFor();
+      await run.getByTestId('alfie-captain-error-text').getByText(failedRun.error).waitFor();
+      assert((await sec.getByText('ייווצר בשאלה הראשונה').count()) === 0, 'guest account exists');
+
+      // On/off: PUT with the current Team ID; off = no next ask.
+      const sw = sec.getByRole('switch', { name: 'בחירה אוטומטית' });
+      assert((await sw.getAttribute('aria-checked')) === 'true', 'switch on');
+      await sw.click();
+      await waitUntil(() => C.puts.length === 1, 'PUT off');
+      assert(
+        JSON.stringify(C.puts[0]) === JSON.stringify({ enabled: false, teamId: 28060 }),
+        `PUT ${JSON.stringify(C.puts[0])}`,
+      );
+      await p.locator('[data-testid=alfie-captain-next][data-kind=off]').waitFor();
+      await next.getByText('לא ישאל: הבחירה האוטומטית כבויה').waitFor();
+      assert((await sw.getAttribute('aria-checked')) === 'false', 'switch off');
+      await sw.click();
+      await waitUntil(() => C.puts.length === 2, 'PUT on');
+      assert(C.puts[1].enabled === true, 'PUT on');
+      await p.locator('[data-testid=alfie-captain-next][data-kind=at]').waitFor();
+
+      // Ask now (test): the confirm says fans are NOT notified; cancel sends nothing.
+      await sec.getByTestId('alfie-captain-ask-now').click();
+      const confirm = sec.getByTestId('alfie-captain-confirm');
+      await confirm.getByText('האוהדים לא יקבלו התראה').waitFor();
+      assert((await confirm.getAttribute('data-mode')) === 'test', 'test confirm');
+      await confirm.getByRole('button', { name: 'ביטול' }).click();
+      await confirm.waitFor({ state: 'detached' });
+      assert(C.posts.length === 0, 'cancel sends nothing');
+      C.askNext.push({
+        event: 15,
+        status: 'picked',
+        askedAt: new Date().toISOString(),
+        answer: `${player.webName} is my captain for GW15 — great home fixture.`,
+        playerId: player.id,
+        playerName: `${player.webName} (${team.shortName})`,
+        creditsBalance: 16,
+        attempts: 1,
+        error: null,
+      });
+      await sec.getByTestId('alfie-captain-ask-now').click();
+      await sec.getByTestId('alfie-captain-confirm-yes').click();
+      await confirm.getByText('שואלים את אלפי').waitFor();
+      await waitUntil(() => C.posts.length === 1, 'POST ask');
+      assert(
+        JSON.stringify(C.posts[0]) === JSON.stringify({ notify: false }),
+        `POST ${JSON.stringify(C.posts[0])}`,
+      );
+      const result = sec.getByTestId('alfie-captain-result');
+      // The player name is isolated (FSI…PDI) inside the Hebrew sentence ("Alfie" is אלפי in Hebrew).
+      await result
+        .getByText(`אלפי בחר ב-\u2068${player.webName} (${team.shortName})\u2069 למחזור 15.`, {
+          exact: true,
+        })
+        .waitFor();
+      await p.locator('[data-testid=alfie-captain-run][data-status=picked][data-event="15"]').waitFor();
+      await run.getByText('נבחר', { exact: true }).waitFor();
+      const row = run.getByTestId('alfie-captain-player');
+      assert(Number(await row.getAttribute('data-player')) === player.id, 'matched player row');
+      await row.getByText(player.webName, { exact: true }).waitFor();
+      await row.getByText(team.shortName, { exact: true }).waitFor();
+      await run.getByText('קרדיטים שנותרו: 16').waitFor();
+      assert((await run.getByTestId('alfie-captain-error-text').count()) === 0, 'no error after a pick');
+      await noHorizontalScroll(p, 'alfie captain section');
+      await sec.scrollIntoViewIfNeeded();
+      await p.waitForTimeout(300);
+      await shot(p, 'admin-captain-he');
+      if (shots) await sec.screenshot({ path: path.join(shots, 'admin-captain-section-he.png') });
+
+      // Ask now and notify fans: its own confirm; a 409 (no GW ahead) explains itself.
+      await sec.getByTestId('alfie-captain-ask-notify').click();
+      await p.locator('[data-testid=alfie-captain-confirm][data-mode=notify]').waitFor();
+      await confirm.getByText('ולשלוח לכל האוהדים').waitFor();
+      C.askNext.push(409);
+      await sec.getByTestId('alfie-captain-confirm-yes').click();
+      await waitUntil(() => C.posts.length === 2, 'POST ask notify');
+      assert(
+        JSON.stringify(C.posts[1]) === JSON.stringify({ notify: true }),
+        `POST ${JSON.stringify(C.posts[1])}`,
+      );
+      await sec.getByTestId('alfie-captain-ask-error').getByText('אין מחזור קרוב לשאול עליו.').waitFor();
+      assert((await result.count()) === 0, 'no stale result after a 409');
+      await p.locator('[data-testid=alfie-captain-run][data-status=picked]').waitFor(); // last run unchanged
+
+      // Advanced (collapsed): the Team ID, validated, saved with the current on/off.
+      const teamInput = sec.getByTestId('alfie-captain-team');
+      assert(!(await teamInput.isVisible()), 'Team ID collapsed');
+      await sec.getByTestId('alfie-captain-advanced').click();
+      assert((await teamInput.inputValue()) === '28060', 'Team ID prefilled');
+      await teamInput.fill('abc');
+      await sec.getByTestId('alfie-captain-team-save').click();
+      await sec.getByText('מספר קבוצה חייב להיות מספר שלם חיובי').waitFor();
+      assert(C.puts.length === 2, 'invalid Team ID not saved');
+      await teamInput.fill(' 123456 ');
+      await teamInput.press('Enter'); // saves the Team ID, not the Ask Alfie settings form
+      await waitUntil(() => C.puts.length === 3, 'PUT team');
+      assert(
+        JSON.stringify(C.puts[2]) === JSON.stringify({ enabled: true, teamId: 123456 }),
+        `PUT ${JSON.stringify(C.puts[2])}`,
+      );
+      await sec.getByText('נשמר').waitFor();
+
+      // The other statuses as the GET reports them: pending (not asked yet), manual (an admin's pick); no guest yet.
+      C.state = {
+        ...C.state,
+        hasGuestToken: false,
+        lastRun: {
+          ...failedRun,
+          event: 16,
+          status: 'pending',
+          askedAt: null,
+          answer: null,
+          error: null,
+          creditsBalance: null,
+          attempts: 0,
+        },
+      };
+      await p.reload();
+      await card.waitFor();
+      await p.locator('[data-testid=alfie-captain-run][data-status=pending]').waitFor();
+      await run.getByText('ממתין', { exact: true }).waitFor();
+      await run.getByText('לא נשאל במחזור הזה.').waitFor();
+      assert((await run.getByTestId('alfie-captain-credits').count()) === 0, 'unknown credits hidden');
+      await sec.getByText('חשבון ה-FPL Lad של האפליקציה ייווצר בשאלה הראשונה.').waitFor();
+      C.state = {
+        ...C.state,
+        hasGuestToken: true,
+        lastRun: { ...failedRun, status: 'manual', error: null, answer: null, askedAt: null },
+      };
+      await p.reload();
+      await p.locator('[data-testid=alfie-captain-run][data-status=manual]').waitFor();
+      await run.getByText('בחירת אדמין', { exact: true }).waitFor();
+      // Never run, season over.
+      C.state = { ...C.state, lastRun: null, nextAskAt: null };
+      await p.reload();
+      await p.locator('[data-testid=alfie-captain-run][data-status=none]').waitFor();
+      await p.locator('[data-testid=alfie-captain-next][data-kind=none]').waitFor();
+      await ctx.close();
+
+      // English (LTR), dark: the same section, translated.
+      const { ctx: en } = await alfieContext(browser, {
+        assistant: alfieConfig(),
+        token: adminToken,
+        locale: 'en',
+        theme: 'dark',
+      });
+      C.state = {
+        ...C.state,
+        nextAskAt,
+        lastRun: {
+          event: 15,
+          status: 'picked',
+          askedAt,
+          answer: `${player.webName} is my captain for GW15.`,
+          playerId: player.id,
+          playerName: `${player.webName} (${team.shortName})`,
+          creditsBalance: 16,
+          attempts: 1,
+          error: null,
+        },
+      };
+      await en.route(
+        (u) => u.origin === API && u.pathname === '/v1/admin/fpl-lad-captain',
+        (r) => r.fulfill(json(C.state)),
+      );
+      const pe = await en.newPage();
+      watch(pe, 'alfie-captain-en');
+      await pe.goto(`${WEB}/admin/`);
+      const cardEn = await openCard(pe, 'settings.assistant');
+      const secEn = cardEn.getByTestId('alfie-captain');
+      await secEn.getByText("Alfie's captain pick (automatic)").waitFor();
+      await secEn.getByText(`Asks at ${short(nextAskAt)}`).waitFor();
+      await secEn.getByText('Last run: GW15').waitFor();
+      await secEn.getByText('Picked', { exact: true }).waitFor();
+      await secEn.getByRole('button', { name: 'Ask now and notify fans' }).waitFor();
+      assert((await pe.evaluate(() => document.documentElement.dir)) === 'ltr', 'English is LTR');
+      await noHorizontalScroll(pe, 'alfie captain section (en)');
+      if (shots) {
+        await secEn.scrollIntoViewIfNeeded();
+        await secEn.screenshot({ path: path.join(shots, 'admin-captain-section-en-dark.png') });
+      }
+      await en.close();
     },
   );
 

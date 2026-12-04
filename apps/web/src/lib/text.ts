@@ -49,3 +49,12 @@ export function initials(name: string, { pairFromOneWord = false } = {}): string
   const out = last ? firstLetter(first) + firstLetter(last) : oneWord(first, pairFromOneWord ? 2 : 1);
   return out.toLocaleUpperCase();
 }
+
+/**
+ * A name (player, team, user) dropped into a sentence of the other direction, wrapped in Unicode isolates (FSI…PDI):
+ * it takes its own direction from its first strong letter and its edge punctuation stays with it, so
+ * "Alfie בחר ב-Haaland (MCI) למחזור 15." never renders as "(Haaland (MCI". Invisible on screen.
+ */
+export function isolate(s: string): string {
+  return `⁨${s}⁩`;
+}

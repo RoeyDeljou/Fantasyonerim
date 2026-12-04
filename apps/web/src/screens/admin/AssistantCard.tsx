@@ -16,6 +16,7 @@ import { CheckIcon, ChatIcon, CloseIcon, EyeIcon } from '@/components/icons';
 import { Button, InlineError, Segmented, Spinner, TextField, cx, errorMessage } from '@/components/ui';
 import { AlfiePanel } from '@/components/assistant/AlfiePanel';
 import { useAlfie } from '@/components/assistant/useAlfie';
+import { FplLadCaptainSection } from './FplLadCaptainSection';
 
 const VISIBILITIES: readonly AssistantVisibility[] = ['off', 'admins', 'everyone'];
 
@@ -24,7 +25,8 @@ const VISIBILITIES: readonly AssistantVisibility[] = ['off', 'admins', 'everyone
  * it — then the launcher opens our in-app panel), the testers (FPL Team IDs that also see it while admins-only),
  * the partner id and the fallback site. Saves like the other
  * settings cards: the server's current settings with only `assistant` replaced. "Preview" opens Alfie right here
- * with the values in the form (saved or not).
+ * with the values in the form (saved or not). Below the form: Alfie's automatic FPL Lad captain pick
+ * (FplLadCaptainSection — its own endpoints, not part of the settings save).
  */
 export function AssistantCard({ server }: { server: AdminSettings }) {
   const { t } = useI18n();
@@ -83,22 +85,18 @@ export function AssistantCard({ server }: { server: AdminSettings }) {
   const help = { off: s.offHelp, admins: s.adminsHelp, everyone: s.everyoneHelp };
   return (
     <>
-      <form onSubmit={submit} noValidate data-testid="alfie-admin">
-        <Collapsible
-          id="settings.assistant"
-          icon={<ChatIcon size={18} />}
-          title={s.title}
-          tone={
-            saved.visibility === 'everyone'
-              ? 'success'
-              : saved.visibility === 'admins'
-                ? 'primary'
-                : 'neutral'
-          }
-          summary={s[saved.visibility]}
-          info={s.info}
-          saveError={saveProblem(t, save)}
-        >
+      <Collapsible
+        id="settings.assistant"
+        icon={<ChatIcon size={18} />}
+        title={s.title}
+        tone={
+          saved.visibility === 'everyone' ? 'success' : saved.visibility === 'admins' ? 'primary' : 'neutral'
+        }
+        summary={s[saved.visibility]}
+        info={s.info}
+        saveError={saveProblem(t, save)}
+      >
+        <form onSubmit={submit} noValidate className="flex flex-col gap-3" data-testid="alfie-admin">
           <div className="flex flex-col gap-1.5">
             <span className="text-sm font-semibold text-ink">{s.visibility}</span>
             <Segmented
@@ -183,8 +181,9 @@ export function AssistantCard({ server }: { server: AdminSettings }) {
               </span>
             )}
           </div>
-        </Collapsible>
-      </form>
+        </form>
+        <FplLadCaptainSection />
+      </Collapsible>
       <AlfiePanel
         open={alfie.panelOpen}
         onClose={alfie.closePanel}

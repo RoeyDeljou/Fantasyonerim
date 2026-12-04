@@ -311,7 +311,7 @@ function Tally({
                     {p?.webName ?? '?'}
                   </span>
                   <span className="text-xs text-muted">
-                    <bdi dir="ltr">{votesText(row.votes, s, f)}</bdi>
+                    <bdi>{votesText(row.votes, s, f)}</bdi>
                     {isTied && <span className="font-semibold text-live"> · {s.tiedMark}</span>}
                   </span>
                 </span>
