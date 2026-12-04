@@ -1,5 +1,4 @@
-import { FplEntryIdSchema } from '@fant/shared';
-import type { AdminFplLadCaptain, FplEntryId, FplLadCaptainRunStatus } from '@fant/shared';
+import type { AdminFplLadCaptain, FplLadCaptainRunStatus } from '@fant/shared';
 
 /**
  * Admin → Settings → "Ask Alfie" → "Alfie's captain pick (automatic)" (screens/admin/FplLadCaptainSection.tsx):
@@ -65,12 +64,4 @@ export function runTone(status: FplLadCaptainRunStatus): RunTone {
     case 'pending':
       return 'warning';
   }
-}
-
-/** The advanced "Team ID" input → an FPL Team ID (positive whole number), or null when invalid. */
-export function parseTeamId(input: string): FplEntryId | null {
-  const raw = input.trim();
-  if (!/^\d+$/.test(raw)) return null;
-  const parsed = FplEntryIdSchema.safeParse(raw);
-  return parsed.success ? parsed.data : null;
 }

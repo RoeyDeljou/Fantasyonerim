@@ -40,7 +40,7 @@ export const adminAssistant = defineSection(
     connected: 'הסקריפט של FPL Lad מוגדר — הכפתור פותח את הווידג׳ט שלהם.',
     capTitle: 'הקפטן של אלפי (אוטומטי)',
     capHelp:
-      'שעתיים לפני כל דדליין האפליקציה שואלת את אלפי מי הקפטן הכי טוב למחזור, קובעת את התשובה כקפטן של FPL Lad בקרב הקפטנים ושולחת לכל המשתמשים "אלפי בחר את הקפטן למחזור N !". בחירה ידנית של אדמין תמיד גוברת.',
+      'שעתיים לפני כל דדליין האפליקציה שואלת את אלפי מי הקפטן הכי טוב למחזור מכל שחקני הפרמייר ליג (לא קשור לאף קבוצה), קובעת את התשובה כקפטן של FPL Lad בקרב הקפטנים ושולחת לכל המשתמשים "אלפי בחר את הקפטן למחזור N !". בחירה ידנית של אדמין תמיד גוברת.',
     capSwitch: 'בחירה אוטומטית',
     capSwitchOn: 'אלפי נשאל שעתיים לפני כל דדליין.',
     capSwitchOff: 'כבוי: את הקפטן של FPL Lad בוחרים ידנית בקרב הקפטנים.',
@@ -76,10 +76,6 @@ export const adminAssistant = defineSection(
     capResultManual: 'למחזור {gw} כבר יש בחירה של אדמין, והיא נשארת.',
     capResultNone: 'עדיין אין בחירה למחזור {gw}. הפרטים למטה.',
     capNoGwAhead: 'אין מחזור קרוב לשאול עליו.',
-    capAdvanced: 'מתקדם: מספר הקבוצה',
-    capTeamId: 'מספר הקבוצה (Team ID) שאלפי נשאל עליה',
-    capTeamHint: 'אלפי עונה בהקשר של קבוצה. ברירת המחדל: הקבוצה של הפודקאסט.',
-    capTeamSave: 'שמירת מספר הקבוצה',
   },
   {
     title: 'Ask Alfie (FPL Lad)',
@@ -117,7 +113,7 @@ export const adminAssistant = defineSection(
     connected: "FPL Lad's script is set — the button opens their widget.",
     capTitle: "Alfie's captain pick (automatic)",
     capHelp:
-      '2 hours before every deadline the app asks Alfie who the best captain for the gameweek is, sets the answer as the FPL Lad captain in the Captain Battle and pushes "Alfie picked his GWN captain!" to every user. An admin\'s own pick always wins.',
+      '2 hours before every deadline the app asks Alfie who the best captain for the gameweek is among all Premier League players (not tied to any team), sets the answer as the FPL Lad captain in the Captain Battle and pushes "Alfie picked his GWN captain!" to every user. An admin\'s own pick always wins.',
     capSwitch: 'Automatic pick',
     capSwitchOn: 'Alfie is asked 2 hours before every deadline.',
     capSwitchOff: 'Off: the FPL Lad captain is picked by hand in the Captain Battle.',
@@ -153,9 +149,5 @@ export const adminAssistant = defineSection(
     capResultManual: "GW{gw} already has an admin's pick; it stays.",
     capResultNone: 'No pick yet for GW{gw}. Details below.',
     capNoGwAhead: 'There is no gameweek ahead to ask about.',
-    capAdvanced: 'Advanced: Team ID',
-    capTeamId: 'Team ID Alfie is asked about',
-    capTeamHint: "Alfie answers in the context of a team. Default: the podcast's team.",
-    capTeamSave: 'Save Team ID',
   },
 );

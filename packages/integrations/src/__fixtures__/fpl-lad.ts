@@ -1,5 +1,7 @@
 /**
  * FPL Lad payloads, shaped after the live responses recorded Dec 2026 (tokens/ids replaced with fakes).
+ * The session is created with `{fpl_team_id: null, manager_name: null}` (captain pick out of ALL players);
+ * the recorded answer "Barnes (NEW)" came from such a team-less session.
  */
 
 export const FPL_LAD_TOKEN = '11111111-2222-4333-8444-555555555555';

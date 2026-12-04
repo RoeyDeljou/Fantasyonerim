@@ -7291,7 +7291,7 @@ async function alfieJourneys(browser, userPage) {
   );
 
   await step(
-    "Admin → Settings → Ask Alfie → Alfie's captain pick: status, on/off (PUT), ask now with a confirm (POST, notify false/true), 409, Team ID",
+    "Admin → Settings → Ask Alfie → Alfie's captain pick: status, on/off (PUT), ask now with a confirm (POST, notify false/true), 409, no Team ID (all PL players)",
     async () => {
       const boot = await (await globalThis.fetch(`${API}/v1/fpl/bootstrap`)).json();
       const player = boot.players.find((pl) => boot.teams.some((tm) => tm.id === pl.teamId));
@@ -7363,6 +7363,10 @@ async function alfieJourneys(browser, userPage) {
       const card = await openCard(p, 'settings.assistant');
       const sec = card.getByTestId('alfie-captain');
       await sec.getByText('הקפטן של אלפי (אוטומטי)').waitFor();
+      // The help says Alfie picks out of ALL Premier League players, not for any team.
+      await sec
+        .getByText('מי הקפטן הכי טוב למחזור מכל שחקני הפרמייר ליג (לא קשור לאף קבוצה)', { exact: false })
+        .waitFor();
       // Status: next ask in local (Israel) time, the failed run with answer, credits, attempts and the error.
       const next = sec.getByTestId('alfie-captain-next');
       await next.getByText(`ישאל ב־${short(nextAskAt)}`).waitFor();
@@ -7378,7 +7382,8 @@ async function alfieJourneys(browser, userPage) {
       await run.getByTestId('alfie-captain-error-text').getByText(failedRun.error).waitFor();
       assert((await sec.getByText('ייווצר בשאלה הראשונה').count()) === 0, 'guest account exists');
 
-      // On/off: PUT with the current Team ID; off = no next ask.
+      // On/off: PUT { enabled, teamId } with the server's internal technical team id echoed back unchanged (the
+      // contract requires it; it is never shown); off = no next ask.
       const sw = sec.getByRole('switch', { name: 'בחירה אוטומטית' });
       assert((await sw.getAttribute('aria-checked')) === 'true', 'switch on');
       await sw.click();
@@ -7458,23 +7463,12 @@ async function alfieJourneys(browser, userPage) {
       assert((await result.count()) === 0, 'no stale result after a 409');
       await p.locator('[data-testid=alfie-captain-run][data-status=picked]').waitFor(); // last run unchanged
 
-      // Advanced (collapsed): the Team ID, validated, saved with the current on/off.
-      const teamInput = sec.getByTestId('alfie-captain-team');
-      assert(!(await teamInput.isVisible()), 'Team ID collapsed');
-      await sec.getByTestId('alfie-captain-advanced').click();
-      assert((await teamInput.inputValue()) === '28060', 'Team ID prefilled');
-      await teamInput.fill('abc');
-      await sec.getByTestId('alfie-captain-team-save').click();
-      await sec.getByText('מספר קבוצה חייב להיות מספר שלם חיובי').waitFor();
-      assert(C.puts.length === 2, 'invalid Team ID not saved');
-      await teamInput.fill(' 123456 ');
-      await teamInput.press('Enter'); // saves the Team ID, not the Ask Alfie settings form
-      await waitUntil(() => C.puts.length === 3, 'PUT team');
-      assert(
-        JSON.stringify(C.puts[2]) === JSON.stringify({ enabled: true, teamId: 123456 }),
-        `PUT ${JSON.stringify(C.puts[2])}`,
-      );
-      await sec.getByText('נשמר').waitFor();
+      // No Team ID anywhere: Alfie picks out of all Premier League players (not tied to any team).
+      assert((await sec.getByTestId('alfie-captain-advanced').count()) === 0, 'no Advanced toggle');
+      assert((await sec.getByTestId('alfie-captain-team').count()) === 0, 'no Team ID field');
+      assert((await sec.getByText('Team ID').count()) === 0, 'no Team ID wording');
+      assert((await sec.getByText('מספר הקבוצה').count()) === 0, 'no team-number wording');
+      assert(C.puts.length === 2, 'only the two switch PUTs');
 
       // The other statuses as the GET reports them: pending (not asked yet), manual (an admin's pick); no guest yet.
       C.state = {
@@ -7545,6 +7539,10 @@ async function alfieJourneys(browser, userPage) {
       const cardEn = await openCard(pe, 'settings.assistant');
       const secEn = cardEn.getByTestId('alfie-captain');
       await secEn.getByText("Alfie's captain pick (automatic)").waitFor();
+      await secEn
+        .getByText('among all Premier League players (not tied to any team)', { exact: false })
+        .waitFor();
+      assert((await secEn.getByText('Team ID').count()) === 0, 'no Team ID wording (en)');
       await secEn.getByText(`Asks at ${short(nextAskAt)}`).waitFor();
       await secEn.getByText('Last run: GW15').waitFor();
       await secEn.getByText('Picked', { exact: true }).waitFor();
@@ -7556,6 +7554,31 @@ async function alfieJourneys(browser, userPage) {
         await secEn.screenshot({ path: path.join(shots, 'admin-captain-section-en-dark.png') });
       }
       await en.close();
+
+      // Hebrew, dark: the same section (screenshots only).
+      if (shots) {
+        const { ctx: heDark } = await alfieContext(browser, {
+          assistant: alfieConfig(),
+          token: adminToken,
+          theme: 'dark',
+        });
+        await heDark.route(
+          (u) => u.origin === API && u.pathname === '/v1/admin/fpl-lad-captain',
+          (r) => r.fulfill(json(C.state)),
+        );
+        const ph = await heDark.newPage();
+        watch(ph, 'alfie-captain-he-dark');
+        await ph.goto(`${WEB}/admin/`);
+        const secHe = (await openCard(ph, 'settings.assistant')).getByTestId('alfie-captain');
+        await secHe.getByText('מכל שחקני הפרמייר ליג', { exact: false }).waitFor();
+        await secHe.getByText('הריצה האחרונה: מחזור 15').waitFor();
+        await noHorizontalScroll(ph, 'alfie captain section (he dark)');
+        await secHe.scrollIntoViewIfNeeded();
+        await ph.waitForTimeout(300);
+        await shot(ph, 'admin-captain-he-dark');
+        await secHe.screenshot({ path: path.join(shots, 'admin-captain-section-he-dark.png') });
+        await heDark.close();
+      }
     },
   );
 

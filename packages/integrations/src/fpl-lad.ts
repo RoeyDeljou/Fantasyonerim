@@ -7,7 +7,9 @@ import { USER_AGENT, describeError } from './http.js';
  * Flow (verified against the live site, Dec 2026), always with the app's OWN guest account:
  *   1. `POST /api/guest {fpl_team_id}` → guest (re)used; token in `set-cookie: fpl_guest_token=…`
  *      (their web client also reads/sends it as the `x-fpl-guest-token` header).
- *   2. `POST /api/sessions/create {fpl_team_id, manager_name}` → `{sessionId}`.
+ *   2. `POST /api/sessions/create {fpl_team_id: null, manager_name: null}` → `{sessionId}`. No team context
+ *      on purpose (owner, Dec 2026): the pick is Alfie's best captain out of ALL players, not tied to any
+ *      squad. With a null team the chat answers from FPL Lad's global predictions (verified live).
  *   3. `POST /api/chat {messages, squad: null, sessionId}` → `text/event-stream` with events
  *      `tool_start`, `text` (`{chunk}`), `restart` (discard text so far), `error` (`{message}`),
  *      `done`, `trace` (huge, ignored without buffering), `credits` (`{balance}`). 402 = out of credits.
@@ -18,7 +20,6 @@ import { USER_AGENT, describeError } from './http.js';
 export const FPL_LAD_BASE_URL = 'https://www.fpl-lad.com';
 export const FPL_LAD_TIMEOUT_MS = 90_000;
 const GUEST_COOKIE = 'fpl_guest_token';
-const MANAGER_NAME = 'Fantasyonerim';
 /** Their partner header accepts `^[a-z0-9_-]{1,40}$` (from their web bundle). */
 const PARTNER_PATTERN = /^[a-z0-9_-]{1,40}$/;
 /** A token we are willing to put in a Cookie header (their tokens are UUIDs). */
@@ -30,7 +31,11 @@ export interface FplLadCaptainAsk {
   baseUrl?: string;
   /** The app account's guest token; null = create one. */
   guestToken: string | null;
-  /** FPL team id used to create the guest (the app passes a configured one). */
+  /**
+   * FPL team id used ONLY to create/re-use the guest account (`POST /api/guest` rejects a null/missing id).
+   * It does NOT influence the answer: the chat session is created with no team, and the chat sends
+   * `squad: null`, so the pick is the best captain out of all players.
+   */
   teamId: number;
   /** Gameweek number for the question. */
   event: number;
@@ -75,13 +80,14 @@ class TokenRejected extends Error {
   }
 }
 
-/** The exact prompt (verified wording + a hint to answer with the FPL web name). */
+/** The exact prompt (verified live, Dec 2026): best captain out of ALL players, not tied to any team. */
 export function fplLadCaptainQuestion(event: number): string {
   if (!Number.isInteger(event) || event < 1 || event > 38) {
     throw new RangeError(`Gameweek must be an integer 1–38, got ${String(event)}`);
   }
   return (
-    `Who is the single best captain for the coming gameweek (GW${event})? ` +
+    `Out of ALL Premier League players in FPL (not limited to any team or squad), ` +
+    `who is the single best captain for the coming gameweek (GW${event})? ` +
     `Reply with ONLY the player's name and club, in exactly this format: Name (Club). No other text. ` +
     `Use the FPL web name.`
   );
@@ -158,10 +164,10 @@ async function attempt(
     throw new FplLadUpstreamError('FPL Lad did not return a guest token', guestRes.status);
   }
 
-  // 2. Chat session.
+  // 2. Chat session — deliberately WITHOUT team context (the guest's teamId above is account plumbing only).
   const sessionRes = await post(client, '/api/sessions/create', activeToken, {
-    fpl_team_id: teamId,
-    manager_name: MANAGER_NAME,
+    fpl_team_id: null,
+    manager_name: null,
   });
   await failOnStatus(sessionRes, '/api/sessions/create', true);
   const { sessionId } = parseJson(
@@ -171,7 +177,7 @@ async function attempt(
     sessionRes.status,
   );
 
-  // 3. Ask.
+  // 3. Ask (no squad either).
   const chatRes = await post(client, '/api/chat', activeToken, {
     messages: [{ role: 'user', content: question }],
     squad: null,

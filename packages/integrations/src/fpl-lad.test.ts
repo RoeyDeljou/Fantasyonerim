@@ -44,8 +44,9 @@ function stream(...events: [string, string][]): string {
 describe('fplLadCaptainQuestion', () => {
   it('keeps the verified wording', () => {
     expect(fplLadCaptainQuestion(14)).toBe(
-      "Who is the single best captain for the coming gameweek (GW14)? Reply with ONLY the player's name and " +
-        'club, in exactly this format: Name (Club). No other text. Use the FPL web name.',
+      'Out of ALL Premier League players in FPL (not limited to any team or squad), who is the single best ' +
+        "captain for the coming gameweek (GW14)? Reply with ONLY the player's name and club, in exactly this " +
+        'format: Name (Club). No other text. Use the FPL web name.',
     );
   });
   it('rejects impossible gameweeks', () => {
@@ -77,7 +78,8 @@ describe('askFplLadCaptain', () => {
       expect(req.headers.get('x-fpl-guest-token')).toBe(FPL_LAD_NEW_TOKEN);
     }
     for (const req of requests) expect(req.headers.get('x-fpl-partner')).toBe('fantasyonerim');
-    expect(bodyOf(session)).toEqual({ fpl_team_id: 28060, manager_name: 'Fantasyonerim' });
+    // No team context: the pick is the best captain out of all players (teamId only creates the guest).
+    expect(bodyOf(session)).toEqual({ fpl_team_id: null, manager_name: null });
     expect(bodyOf(chat)).toEqual({
       messages: [{ role: 'user', content: fplLadCaptainQuestion(14) }],
       squad: null,

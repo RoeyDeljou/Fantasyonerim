@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { nextAsk, parseTeamId, runTone, shortDateTime } from './fplLadCaptain';
+import { nextAsk, runTone, shortDateTime } from './fplLadCaptain';
 
 const TZ = 'Asia/Jerusalem';
 
@@ -44,14 +44,5 @@ describe('runTone', () => {
     expect(runTone('manual')).toBe('primary');
     expect(runTone('failed')).toBe('live');
     expect(runTone('pending')).toBe('warning');
-  });
-});
-
-describe('parseTeamId', () => {
-  it('accepts a positive whole number (trimmed)', () => {
-    expect(parseTeamId(' 28060 ')).toBe(28060);
-  });
-  it.each(['', 'abc', '0', '-5', '12.5', '1e5', '100000000'])('rejects %j', (v) => {
-    expect(parseTeamId(v)).toBeNull();
   });
 });

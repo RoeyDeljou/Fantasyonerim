@@ -7,22 +7,12 @@ import { useSection } from '@/i18n/section';
 import { adminAssistant } from '@/i18n/sections/adminAssistant';
 import { isApiError } from '@/lib/api';
 import { useAskFplLadCaptain, useFplLadCaptain, useSaveFplLadCaptain } from '@/lib/adminQueries';
-import { nextAsk, parseTeamId, runTone, shortDateTime } from '@/lib/fplLadCaptain';
+import { nextAsk, runTone, shortDateTime } from '@/lib/fplLadCaptain';
 import { useFplIndex } from '@/lib/queries';
 import { isolate } from '@/lib/text';
 import { ImageWithFallback, fplImage } from '@/components/FplImages';
-import { CheckIcon, ChevronDownIcon, ClockIcon, CrownIcon, RefreshIcon } from '@/components/icons';
-import {
-  Badge,
-  Button,
-  InlineError,
-  Skeleton,
-  Spinner,
-  Switch,
-  TextField,
-  cx,
-  errorMessage,
-} from '@/components/ui';
+import { ClockIcon, CrownIcon, RefreshIcon } from '@/components/icons';
+import { Badge, Button, InlineError, Skeleton, Spinner, Switch, cx, errorMessage } from '@/components/ui';
 
 type Run = NonNullable<AdminFplLadCaptain['lastRun']>;
 type AskMode = 'test' | 'notify';
@@ -30,7 +20,9 @@ type AskMode = 'test' | 'notify';
 /**
  * Admin → Settings → "Ask Alfie (FPL Lad)" → "Alfie's captain pick (automatic)": on/off, when Alfie is asked next,
  * the latest run (GW, status, his answer as received, the matched player, credits, error) and "Ask now" (a test that
- * doesn't notify the fans, or one that does — both behind a confirm). The Team ID is behind "Advanced".
+ * doesn't notify the fans, or one that does — both behind a confirm). Alfie picks the best captain out of all Premier
+ * League players — not tied to any team, so there is no Team ID here. The server keeps an internal technical team id
+ * (only to create the app's FPL Lad account); the switch PUTs it back unchanged as the contract requires.
  * Data: GET/PUT /v1/admin/fpl-lad-captain, POST …/ask (lib/adminQueries.ts). Not a <form>: it sits next to the card's.
  */
 export function FplLadCaptainSection() {
@@ -65,7 +57,6 @@ export function FplLadCaptainSection() {
           {!data.hasGuestToken && <p className="text-sm text-muted">{s.capNoGuest}</p>}
           <LastRun run={data.lastRun} />
           <AskNow />
-          <TeamIdField data={data} />
         </>
       ) : query.isError ? (
         <div className="flex flex-col gap-2" data-testid="alfie-captain-error">
@@ -301,90 +292,6 @@ function AskNow() {
           {outcome}
         </p>
       )}
-    </div>
-  );
-}
-
-/** Advanced, collapsed: the Team ID the app's FPL Lad account asks about. */
-function TeamIdField({ data }: { data: AdminFplLadCaptain }) {
-  const s = useSection(adminAssistant);
-  const { t } = useI18n();
-  const save = useSaveFplLadCaptain();
-  const [open, setOpen] = useState(false);
-  const [input, setInput] = useState(String(data.teamId));
-  const [invalid, setInvalid] = useState(false);
-  const [flash, setFlash] = useState(false);
-
-  function submit() {
-    const teamId = parseTeamId(input);
-    if (teamId === null) {
-      setInvalid(true);
-      return;
-    }
-    setInvalid(false);
-    setFlash(false);
-    save.mutate({ enabled: data.enabled, teamId }, { onSuccess: () => setFlash(true) });
-  }
-
-  return (
-    <div className="flex flex-col gap-2">
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls="alfie-captain-advanced"
-        onClick={() => setOpen((o) => !o)}
-        className="-ms-2 inline-flex min-h-11 items-center gap-1.5 self-start rounded-lg px-2 text-sm font-semibold text-primary hover:bg-surface-2"
-        data-testid="alfie-captain-advanced"
-      >
-        <ChevronDownIcon
-          size={16}
-          aria-hidden="true"
-          className={cx('shrink-0 transition-transform motion-reduce:transition-none', open && 'rotate-180')}
-        />
-        {s.capAdvanced}
-      </button>
-      <div id="alfie-captain-advanced" hidden={!open} className="flex flex-col gap-2">
-        <TextField
-          label={s.capTeamId}
-          hint={s.capTeamHint}
-          inputMode="numeric"
-          dir="ltr"
-          autoComplete="off"
-          value={input}
-          error={invalid ? s.testerInvalid : null}
-          onChange={(e) => {
-            setInput(e.target.value);
-            setInvalid(false);
-            setFlash(false);
-          }}
-          onKeyDown={(e) => {
-            // Enter saves the Team ID, never the Ask Alfie settings form around this section.
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              submit();
-            }
-          }}
-          data-testid="alfie-captain-team"
-        />
-        {save.isError && <InlineError>{errorMessage(t, save.error)}</InlineError>}
-        <div className="flex flex-wrap items-center gap-3">
-          <Button
-            variant="secondary"
-            disabled={save.isPending}
-            onClick={submit}
-            data-testid="alfie-captain-team-save"
-          >
-            {save.isPending && <Spinner />}
-            {s.capTeamSave}
-          </Button>
-          {flash && (
-            <span role="status" className="flex items-center gap-1 text-sm font-semibold text-success">
-              <CheckIcon size={16} />
-              {t.common.saved}
-            </span>
-          )}
-        </div>
-      </div>
     </div>
   );
 }
