@@ -306,3 +306,21 @@ the captain battle. Contract: `packages/shared/src/communityCaptain.ts`.
   battle (same rows, labels, tags, team-linked rows; the FPL Lad player is cleared as in the live rollover; hand-picked
   custom rows keep their player because the DB check requires one), then the community row is set. The hot caches
   (live battle, config, season captains, the vote state) are invalidated.
+
+## FPL Lad auto captain (admin)
+
+Alfie picks the FPL Lad captain of the Captain Battle automatically, 2 h before each deadline (job `fpl_lad_captain`,
+docs/INTEGRATIONS.md §7). Contract: `packages/shared/src/fplLadCaptain.ts`.
+
+| Method | Path                            | Auth | Body                           | Response                                                   |
+| ------ | ------------------------------- | ---- | ------------------------------ | ---------------------------------------------------------- |
+| GET    | `/v1/admin/fpl-lad-captain`     | 🛡    | –                              | `AdminFplLadCaptain`                                       |
+| PUT    | `/v1/admin/fpl-lad-captain`     | 🛡    | `AdminFplLadCaptainUpdateBody` | `AdminFplLadCaptain` · 400 invalid body                    |
+| POST   | `/v1/admin/fpl-lad-captain/ask` | 🛡    | `AdminFplLadCaptainAskBody`    | `AdminFplLadCaptain` (after the attempt) · 409 no GW ahead |
+
+- The guest token is never returned: only `hasGuestToken`. `lastRun` is the latest GW's run: `pending` (being
+  retried), `picked`, `manual` (an admin's pick, never overwritten) or `failed` (the admins were pushed).
+- **Ask now** asks for the next GW (deadline ahead) at once and uses one FPL Lad credit. `notify` (default false)
+  also pushes the fans, once per GW.
+- `PUT /v1/admin/captain-battle` records an FPL Lad player or linked team that differs from the automatic pick as
+  the admin's (`manual`). A "not picked yet" FPL Lad row for a GW with an automatic pick keeps the automatic pick.

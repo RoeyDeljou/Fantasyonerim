@@ -6,6 +6,7 @@ import { PrismaClient } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
 import { vi } from 'vitest';
 import { buildApp, type AppDeps } from '../src/app.js';
+import { JOBS } from '../src/jobs/index.js';
 import type { AppConfig, Clock, RateLimitConfig } from '../src/context.js';
 import type { IntegrationFactories } from '../src/integrations/factories.js';
 import type { MediaStore } from '../src/media/store.js';
@@ -74,7 +75,19 @@ export interface TestAppOptions {
   fetch?: typeof fetch;
   config?: Partial<AppConfig>;
   logger?: AppDeps['logger'];
+  /** Only these jobs (default: every registered job). */
+  jobs?: AppDeps['jobs'];
 }
+
+/**
+ * Tests never reach FPL Lad: a test that exercises the auto captain passes its own fake. The job itself is opt-in
+ * (`jobs: [fplLadCaptainJob]`): most tests' clocks sit within 2 h of a deadline, its window, and their query / push
+ * counts would otherwise include it.
+ */
+const noFplLad: Partial<IntegrationFactories> = {
+  askFplLadCaptain: () => Promise.reject(new Error('FPL Lad is not faked in this test')),
+};
+const DEFAULT_TEST_JOBS = JOBS.filter((job) => job.name !== 'fpl_lad_captain');
 
 export async function buildTestApp(prisma: PrismaClient, options: TestAppOptions = {}) {
   const fpl = options.fpl ?? new FakeFplService();
@@ -83,11 +96,12 @@ export async function buildTestApp(prisma: PrismaClient, options: TestAppOptions
     prisma,
     fpl,
     clock,
-    ...(options.integrations ? { integrations: options.integrations } : {}),
+    integrations: { ...noFplLad, ...options.integrations },
     ...(options.push !== undefined ? { push: options.push } : {}),
     ...(options.media ? { media: options.media } : {}),
     ...(options.fetch ? { fetch: options.fetch } : {}),
     ...(options.logger !== undefined ? { logger: options.logger } : {}),
+    jobs: options.jobs ?? DEFAULT_TEST_JOBS,
     config: {
       corsOrigins: options.corsOrigins ?? ['http://localhost:3000'],
       secretsKey: devSecretsKey(),

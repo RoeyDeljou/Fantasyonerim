@@ -1,4 +1,5 @@
 import {
+  askFplLadCaptain,
   buildInstagramConnectUrl,
   completeInstagramConnect,
   createAppleLinkResolver,
@@ -11,6 +12,7 @@ import {
   createYouTubeLinkResolver,
   createYouTubeSource,
   fetchSpotifyEpisodeThumbnail,
+  parseCaptainAnswer,
   resolveEpisodeLinks,
   resolveXUser,
   resolveYouTubeChannel,
@@ -36,6 +38,9 @@ export interface IntegrationFactories {
   resolveYouTubeChannel: typeof resolveYouTubeChannel;
   createYouTubeSource: typeof createYouTubeSource;
   createYouTubeLinkResolver: typeof createYouTubeLinkResolver;
+  /** FPL Lad auto captain: ask Alfie with the app's own guest account (fplLadCaptain/service.ts). */
+  askFplLadCaptain: typeof askFplLadCaptain;
+  parseCaptainAnswer: typeof parseCaptainAnswer;
 }
 
 export const realIntegrations: IntegrationFactories = {
@@ -54,4 +59,6 @@ export const realIntegrations: IntegrationFactories = {
   resolveYouTubeChannel,
   createYouTubeSource,
   createYouTubeLinkResolver,
+  askFplLadCaptain,
+  parseCaptainAnswer,
 };

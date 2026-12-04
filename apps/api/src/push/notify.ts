@@ -24,7 +24,8 @@ export interface Recipient {
 }
 
 /** What a batch is, for the logs and the admin push-health view. */
-export type NotifyKind = 'news' | 'live' | 'deadline' | 'gw_summary' | 'comment' | 'admin' | 'test';
+export type NotifyKind =
+  'news' | 'live' | 'deadline' | 'gw_summary' | 'comment' | 'admin' | 'captain' | 'test';
 
 export interface NotifyRequest {
   kind: NotifyKind;

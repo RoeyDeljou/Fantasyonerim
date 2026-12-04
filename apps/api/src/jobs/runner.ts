@@ -156,15 +156,22 @@ export class JobRunner {
   private async runDueNow(): Promise<JobName[]> {
     const now = this.ctx.clock.now();
     this.ctx.db.maybeLogHourly(this.log);
-    // Quiet hours (night, Israel time): jobs run at most every 30 min.
+    // Quiet hours (night, Israel time): jobs run at most every 30 min — except deadline-driven ones
+    // (`ignoresQuietHours`), which keep their cadence.
+    let throttled = false;
     if (isQuietHour(now, this.ctx.config.keepAlive?.quietHours)) {
-      if (now.getTime() - this.lastQuietRunAt < QUIET_JOBS_EVERY_MS) return [];
-      this.lastQuietRunAt = now.getTime();
+      if (now.getTime() - this.lastQuietRunAt < QUIET_JOBS_EVERY_MS) {
+        throttled = true;
+        if (![...this.jobs.values()].some((job) => job.ignoresQuietHours === true)) return [];
+      } else {
+        this.lastQuietRunAt = now.getTime();
+      }
     }
     // One read of every lease on boot; afterwards lastRunAt / state come from memory (an idle tick: no query).
     await this.load();
     const ran: JobName[] = [];
     for (const [name, job] of this.jobs) {
+      if (throttled && job.ignoresQuietHours !== true) continue;
       if (!this.isDue(job, this.mem(name), now.getTime())) continue;
       if (this.ctx.dbCircuit.isRefusing) break; // the database went away mid-tick: the rest waits
       const status = await this.execute(job, now, false).catch((err: unknown) => {

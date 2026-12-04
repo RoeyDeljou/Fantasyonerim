@@ -553,3 +553,38 @@ model CommunityCaptainResult {
   /// When the admins were pushed about a tie / no votes.
   adminNotifiedAt DateTime?
 }
+
+/// FPL Lad auto captain (jobs/fplLadCaptain.ts): singleton settings row (id = 1), created with the defaults on first
+/// use. The guest token is the app's own FPL Lad guest account.
+model FplLadCaptainConfig {
+  id            Int      @id @default(1)
+  enabled       Boolean  @default(true)
+  /// The FPL Team ID Alfie is asked about (default: the owner's team).
+  teamId        Int      @default(28060)
+  /// AES-256-GCM (secrets.ts) of the FPL Lad guest token. Never logged, never returned.
+  guestTokenEnc String?
+  updatedAt     DateTime @updatedAt
+}
+
+/// One row per GW the FPL Lad auto captain ran for (or found an admin pick for).
+model FplLadCaptainRun {
+  event           Int       @id
+  /// "pending" | "picked" | "manual" | "failed"
+  status          String
+  /// "auto" = set by Alfie's answer (job or admin "ask now"); "admin" = set by hand in the captain battle editor.
+  source          String?
+  askedAt         DateTime?
+  attempts        Int       @default(0)
+  /// Alfie's raw answer (≤ 200 chars).
+  answer          String?
+  playerId        Int?
+  playerName      String?
+  creditsBalance  Int?
+  lastError       String?
+  /// When every user was pushed "Alfie picked his GW captain" (null = not pushed / not to be pushed).
+  usersNotifiedAt DateTime?
+  /// When the admins were pushed that no captain could be picked.
+  adminNotifiedAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}

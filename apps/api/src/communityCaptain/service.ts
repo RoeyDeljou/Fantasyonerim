@@ -95,9 +95,18 @@ export interface CommunityPick {
 
 /** The community captain of the battle saved for exactly `event`. */
 export async function communityPickOf(db: Db, event: number): Promise<CommunityPick> {
+  return permanentPickOf(db, event, 'COMMUNITY');
+}
+
+/** The FPL Lad row of the battle saved for exactly `event` (same shape as the community one). */
+export async function fplLadPickOf(db: Db, event: number): Promise<CommunityPick> {
+  return permanentPickOf(db, event, 'FPL_LAD');
+}
+
+async function permanentPickOf(db: Db, event: number, kind: PermanentDbKind): Promise<CommunityPick> {
   const battle = await db.captainBattle.findUnique({
     where: { event },
-    include: { entries: { where: { kind: 'COMMUNITY' }, orderBy: { order: 'asc' } } },
+    include: { entries: { where: { kind }, orderBy: { order: 'asc' } } },
   });
   if (battle === null) return { battleExists: false, isSet: false, playerId: null };
   const row = battle.entries[0];
@@ -109,15 +118,14 @@ export async function communityPickOf(db: Db, event: number): Promise<CommunityP
   };
 }
 
+export type PermanentDbKind = 'COMMUNITY' | 'FPL_LAD';
+
+/** Advisory lock key serialising every automatic / admin write of GW `event`'s battle (job vs admin). */
+export const battleLockKey = (event: number) => 7_000_000 + event;
+
 /**
- * Sets the community captain's player in the captain battle saved for `event`.
- *
- * - No battle for `event` yet: it is created from the latest earlier battle, like an admin saving the editor for
- *   the new GW: the same rows in the same order with their labels and tags; team-linked rows keep their team; the
- *   FPL Lad row starts "not picked yet" (a hand-picked player belongs to the GW it was picked for, which is what the
- *   live battle's rollover shows); other hand-picked rows keep their player (the DB check requires one on a custom
- *   row). No earlier battle: just the two permanent rows.
- * - `overwrite: false` leaves a community row that is already set (a manual pick) alone and says so.
+ * Sets the community captain's player in the captain battle saved for `event` (see setPermanentPlayer).
+ * `overwrite: false` leaves a community row that is already set (a manual pick) alone and says so.
  */
 export async function setCommunityPlayer(
   tx: Prisma.TransactionClient,
@@ -126,10 +134,32 @@ export async function setCommunityPlayer(
   now: Date,
   overwrite: boolean,
 ): Promise<{ applied: boolean; existingPlayerId: number | null }> {
-  // Serialises concurrent writers for this GW (job vs admin) inside the transaction.
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(${7_000_000 + event})`;
-  const current = await communityPickOf(tx, event);
-  if (current.isSet && !overwrite) return { applied: false, existingPlayerId: current.playerId };
+  return setPermanentPlayer(tx, 'COMMUNITY', event, playerId, now, (current) => !current.isSet || overwrite);
+}
+
+/**
+ * Sets the player of a permanent row (community or FPL Lad) in the captain battle saved for `event`.
+ *
+ * - No battle for `event` yet: it is created from the latest earlier battle, like an admin saving the editor for
+ *   the new GW: the same rows in the same order with their labels and tags; team-linked rows keep their team; the
+ *   permanent rows start "not picked yet" (a hand-picked player belongs to the GW it was picked for, which is what
+ *   the live battle's rollover shows); custom hand-picked rows keep their player (the DB check requires one on a
+ *   custom row). No earlier battle: just the two permanent rows.
+ * - `mayWrite(current)` is asked under the GW's advisory lock with the row as it is now: false leaves it alone (a
+ *   manual pick) and says so.
+ */
+export async function setPermanentPlayer(
+  tx: Prisma.TransactionClient,
+  kind: PermanentDbKind,
+  event: Gameweek,
+  playerId: number,
+  now: Date,
+  mayWrite: (current: CommunityPick) => boolean,
+): Promise<{ applied: boolean; existingPlayerId: number | null }> {
+  // Serialises concurrent writers for this GW (jobs vs admin) inside the transaction.
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(${battleLockKey(event)})`;
+  const current = await permanentPickOf(tx, event, kind);
+  if (!mayWrite(current)) return { applied: false, existingPlayerId: current.playerId };
 
   const newest = await tx.captainBattle.findFirst({
     where: { event: { gt: event } },
@@ -149,13 +179,13 @@ export async function setCommunityPlayer(
       tag: e.tag,
       source: e.source,
       entryId: e.entryId,
-      playerId: e.kind === 'FPL_LAD' && e.source === 'PLAYER' ? null : e.playerId,
+      playerId: e.kind !== 'CUSTOM' && e.source === 'PLAYER' ? null : e.playerId,
     }));
-    for (const kind of ['FPL_LAD', 'COMMUNITY'] as const) {
-      if (rows.some((r) => r.kind === kind)) continue;
+    for (const permanent of ['FPL_LAD', 'COMMUNITY'] as const) {
+      if (rows.some((r) => r.kind === permanent)) continue;
       rows.unshift({
-        label: DEFAULT_CAPTAIN_LABELS[kind === 'COMMUNITY' ? 'community' : 'fpl_lad'],
-        kind,
+        label: DEFAULT_CAPTAIN_LABELS[permanent === 'COMMUNITY' ? 'community' : 'fpl_lad'],
+        kind: permanent,
         tag: null,
         source: 'PLAYER',
         entryId: null,
@@ -174,22 +204,22 @@ export async function setCommunityPlayer(
     });
   }
 
-  const community = [...battle.entries].sort((a, b) => a.order - b.order).find((e) => e.kind === 'COMMUNITY');
-  if (community === undefined) {
+  const row = [...battle.entries].sort((a, b) => a.order - b.order).find((e) => e.kind === kind);
+  if (row === undefined) {
     const next = Math.max(-1, ...battle.entries.map((e) => e.order)) + 1;
     await tx.captainBattleEntry.create({
       data: {
         battleId: battle.id,
         order: next,
-        label: DEFAULT_CAPTAIN_LABELS.community,
-        kind: 'COMMUNITY',
+        label: DEFAULT_CAPTAIN_LABELS[kind === 'COMMUNITY' ? 'community' : 'fpl_lad'],
+        kind,
         source: 'PLAYER',
         playerId,
       },
     });
   } else {
     await tx.captainBattleEntry.update({
-      where: { id: community.id },
+      where: { id: row.id },
       data: { source: 'PLAYER', playerId, entryId: null },
     });
   }

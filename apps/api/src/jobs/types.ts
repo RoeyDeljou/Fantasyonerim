@@ -14,6 +14,7 @@ export type JobName =
   | 'gameweek_summary'
   | 'gameweek_roundup'
   | 'community_captain'
+  | 'fpl_lad_captain'
   | 'live_alerts'
   | 'cleanup'
   | 'image_variants'
@@ -85,6 +86,11 @@ export interface Job {
    * `everyMs`), so it rides along with bursts of other database activity.
    */
   idleEveryMs?: number;
+  /**
+   * Deadline-driven jobs that must keep their own cadence at night: quiet hours (perf/keepAlive.ts) don't throttle
+   * them. Their plan must stay DB-free outside their action times.
+   */
+  ignoresQuietHours?: boolean;
   run(ctx: JobRunContext): Promise<JobOutcome | void>;
 }
 

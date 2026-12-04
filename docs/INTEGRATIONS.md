@@ -346,6 +346,64 @@ Admin console → **Settings** → **Ask Alfie (FPL Lad)**:
 
 Changes reach the apps within a few minutes (the public config is cached briefly); no deploy needed.
 
+### Auto captain: Alfie picks the FPL Lad captain of the Captain Battle
+
+Owner's rule: two hours before every deadline the app itself asks Alfie "who is the best captain for the coming
+gameweek", and his answer becomes the **FPL Lad captain** row of that GW's Captain Battle, with nobody asking or
+assigning by hand. It uses the app's **own FPL Lad guest account**, under the owner's agreement with FPL Lad.
+
+**Flow** (job `fpl_lad_captain`, `apps/api/src/jobs/fplLadCaptain.ts` + `apps/api/src/fplLadCaptain/`):
+
+1. The job checks every minute, using only the cached FPL bootstrap and its own state, so it sends no database query
+   outside the window. Quiet hours do not slow it down, because the deadline sets the time. It is skipped while the
+   database is down (DB outage mode). It also runs from the external cron tick (`POST /internal/jobs/tick`).
+2. At **deadline − 2 h** it calls `askFplLadCaptain` (`packages/integrations/src/fpl-lad.ts`) with the stored guest
+   token and the configured Team ID (default **28060**, the owner's team). The question text comes from
+   `fplLadCaptainQuestion(gw)`. A call takes about 5–20 s and is capped at 90 s.
+3. `parseCaptainAnswer` reads `{ name, club }` from the reply. The API then matches it to exactly one FPL player
+   (`fplLadCaptain/match.ts`). Names are compared lowercased, without accents and punctuation, in this order: FPL web
+   name, first + second name, second name, web name without its initial. The club (short name, full name or a
+   common alias like "Man City", "Spurs", "Nott'm Forest") narrows the candidates. An unknown club is ignored. Several
+   candidates mean the match fails: the API never guesses.
+4. On a match it sets the battle's FPL Lad row for that GW. If the GW has no battle yet, one is created from the
+   latest earlier battle, like the Community Captain vote does. The run is recorded as `picked` / `auto`, and every
+   user with notifications on is pushed **"Alfie picked his GW{N} captain!"** (Hebrew: "Alfie בחר את הקפטן שלו
+   למחזור {N}!"). The push goes to users with the **"Deadline reminders and gameweek summaries"** (`fpl`)
+   preference on, opens `/live/?view=captains`, and is sent once per GW (`NotificationLog` key
+   `fpl_lad_captain:<gw>:picked`), even across restarts.
+
+**An admin's pick always wins.** If an admin saved an FPL Lad player (or a linked team) for the GW in the Captain
+Battle editor, the job does not ask and does not push, and the run is recorded as `manual`. An admin edit after the
+automatic pick stands, because the job never runs twice for a GW. If the editor was opened before the automatic pick
+and still says "not picked yet", saving it keeps the automatic pick.
+
+**Credits.** FPL Lad gives **20 free credits per GW**, and each question costs **1**. Normally that is one question
+per GW, plus one per retry and per admin "Ask now". The balance after the last question is shown on the admin card.
+
+**Failures** (FPL Lad down or slow, out of credits, an answer with no player in it, no match, an ambiguous match) are
+recorded with Alfie's raw answer (first 200 characters) and retried **every 5 minutes** until **deadline − 10 min**.
+After that the GW is `failed` and every admin gets **one** push ("FPL Lad captain not picked (GW N)",
+`/admin/?card=battle`, key `fpl_lad_captain:<gw>:failed`) to pick by hand. If the server slept through the whole
+window, the job does not ask after the deadline: it closes the GW as failed and pushes the admins.
+
+**Admin** (`/v1/admin/fpl-lad-captain`, docs/API.md): the status (on/off, Team ID, whether a guest account exists,
+the last run with its answer, player, status, credits and error, and the next ask time), a switch to turn it on or
+off, the Team ID, and **Ask now**. Ask now asks for the next GW straight away (1 credit). It never overwrites an
+admin's pick, and it pushes the fans only when `notify: true`. The job still asks again in the window, so the pick is
+fresh.
+
+**Secrets.** The guest token is stored AES-256-GCM-encrypted with `SECRETS_KEY` (`FplLadCaptainConfig.guestTokenEnc`)
+and saved again after every call (FPL Lad may replace a rejected token). It is never logged and never returned: the
+admin card only shows `hasGuestToken`. If `SECRETS_KEY` rotates, the old token can't be read, and a new guest
+account is created on the next call.
+
+**Switching to an official FPL Lad endpoint later.** Everything FPL Lad-specific is in
+`packages/integrations/src/fpl-lad.ts`, behind `askFplLadCaptain(...) → { text, guestToken, creditsBalance }` and
+`parseCaptainAnswer`. If FPL Lad offers a partner API (for example a "captain pick" endpoint that returns structured
+data, or an API key instead of a guest token), only that file changes: keep the signature, or return `text` as
+"Name (Club)". The API side (window, matching, battle, pushes, admin card) stays the same. An API key would be
+stored the same way as the guest token.
+
 ## Reference: stored settings
 
 | Integration | Settings (shown in the console)          | Secrets (write-only, encrypted)                                     |

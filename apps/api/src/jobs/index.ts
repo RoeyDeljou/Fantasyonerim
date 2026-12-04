@@ -2,6 +2,7 @@ import type { IntegrationId } from '@fant/shared';
 import { cleanupJob, deadlineRemindersJob, gameweekSummaryJob } from './fpl.js';
 import { dbBackupJob } from './backup.js';
 import { communityCaptainJob } from './communityCaptain.js';
+import { fplLadCaptainJob } from './fplLadCaptain.js';
 import { liveAlertsJob } from './liveAlerts.js';
 import { podcastJob } from './podcast.js';
 import { gameweekRoundupJob } from './roundup.js';
@@ -24,6 +25,8 @@ export const JOBS: readonly Job[] = [
   gameweekRoundupJob,
   // Tallies the Community Captain vote once a deadline has passed (and pushes the admins on a tie).
   communityCaptainJob,
+  // FPL Lad's captain 2 h before each deadline (asks Alfie, sets the battle's FPL Lad row, pushes everyone).
+  fplLadCaptainJob,
   liveAlertsJob,
   cleanupJob,
   // Last: smaller image copies for existing media, a few per run, outside matches and quiet hours.

@@ -43,6 +43,7 @@ import { adminNewsRoutes } from './routes/adminNews.js';
 import { blockRoutes } from './routes/blocks.js';
 import { communityRoutes } from './routes/community.js';
 import { communityCaptainRoutes } from './routes/communityCaptain.js';
+import { fplLadCaptainRoutes } from './routes/fplLadCaptain.js';
 import { uploadRoutes } from './routes/uploads.js';
 import { avatarRoutes } from './routes/avatar.js';
 import { integrationRoutes } from './routes/integrations.js';
@@ -339,6 +340,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   adminNewsRoutes(app, ctx, auth);
   communityRoutes(app, ctx, auth, communityLimits);
   communityCaptainRoutes(app, ctx, auth, communityLimits.writes);
+  fplLadCaptainRoutes(app, ctx, auth);
   blockRoutes(app, ctx, auth, communityLimits.writes);
   uploadRoutes(app, ctx, auth, uploadLimit);
   avatarRoutes(app, ctx, auth, uploadLimit);
@@ -374,7 +376,7 @@ export function routePath(request: FastifyRequest): string {
  * result drop the tally themselves). Everything else under these prefixes invalidates: when in doubt, invalidate.
  */
 const COMMUNITY_NEUTRAL_WRITES =
-  /^\/v1\/(admin\/(settings|news|push|integrations|invites|captain-battle|community-captain|broadcast|me\/password)|admin-invites\/|community-captain$|me\/notification-prefs$)/;
+  /^\/v1\/(admin\/(settings|news|push|integrations|invites|captain-battle|community-captain|fpl-lad-captain|broadcast|me\/password)|admin-invites\/|community-captain$|me\/notification-prefs$)/;
 
 /** Whether a successful (or 5xx) non-GET to `path` may have changed the community feed head or vote tally. */
 export function changesCommunity(path: string): boolean {

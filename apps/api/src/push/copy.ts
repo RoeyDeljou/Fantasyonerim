@@ -283,3 +283,31 @@ export function communityCaptainNoVotesCopy(locale: Locale, gameweek: number): P
         body: 'Pick the community captain by hand.',
       };
 }
+
+// ---------- FPL Lad auto captain ----------
+
+/** Everyone: FPL Lad's Alfie picked the FPL Lad captain of the captain battle for GW `gameweek`. */
+export function fplLadCaptainPickedCopy(locale: Locale, gameweek: number): PushText {
+  return locale === 'he'
+    ? {
+        title: `Alfie בחר את הקפטן שלו למחזור ${gameweek}!`,
+        body: 'לחצו כדי לראות את הבחירה בקרב הקפטנים החי',
+      }
+    : {
+        title: `Alfie picked his GW${gameweek} captain!`,
+        body: 'Tap to see his pick in the Live Captain Battle',
+      };
+}
+
+/** Admins: no usable answer from Alfie by 10 minutes before the deadline — pick the FPL Lad captain by hand. */
+export function fplLadCaptainFailedCopy(locale: Locale, gameweek: number): PushText {
+  return locale === 'he'
+    ? {
+        title: `⚠️ הקפטן של FPL Lad לא נבחר (מחזור ${gameweek})`,
+        body: 'לא הצלחנו לקבל קפטן מ-Alfie. בחרו את הקפטן של FPL Lad ידנית בקרב הקפטנים.',
+      }
+    : {
+        title: `⚠️ FPL Lad captain not picked (GW${gameweek})`,
+        body: "Couldn't get a captain from Alfie. Pick the FPL Lad captain by hand in the Captain Battle.",
+      };
+}

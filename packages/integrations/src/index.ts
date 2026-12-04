@@ -116,3 +116,14 @@ export type {
   YouTubeVideoRef,
   YouTubeEpisodeRef,
 } from './youtube.js';
+export {
+  FPL_LAD_BASE_URL,
+  FPL_LAD_TIMEOUT_MS,
+  askFplLadCaptain,
+  fplLadCaptainQuestion,
+  parseCaptainAnswer,
+  FplLadOutOfCreditsError,
+  FplLadUpstreamError,
+  SseParser,
+} from './fpl-lad.js';
+export type { FplLadCaptainAsk, FplLadCaptainAnswer, SseEvent } from './fpl-lad.js';

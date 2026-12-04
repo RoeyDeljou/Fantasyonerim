@@ -66,3 +66,23 @@ older episodes keep no YouTube link (accepted).
 
 Client-facing setup steps: see `docs/INTEGRATIONS.md`. Tests: `npx vitest run packages/integrations` (offline,
 recorded payloads in `src/__fixtures__/`).
+
+## FPL Lad captain pick (`askFplLadCaptain`)
+
+Under the owner's agreement with FPL Lad (fpl-lad.com, assistant "Alfie"), apps/api asks Alfie for its captain
+pick ~2 h before each deadline, always with the app's **own** dedicated guest account (never a personal one):
+
+```ts
+const answer = await askFplLadCaptain({ fetch, guestToken, teamId, event, partner: 'fantasyonerim', signal });
+// → { text: 'Barnes (NEW)', guestToken, creditsBalance }  — persist guestToken encrypted (it may change)
+parseCaptainAnswer(answer.text); // → { name: 'Barnes', club: 'NEW' } | null
+```
+
+Flow: `POST /api/guest {fpl_team_id}` (token via `set-cookie: fpl_guest_token` / `x-fpl-guest-token`; a stored
+token is sent as both cookie and header so the same guest is re-used) → `POST /api/sessions/create` →
+`POST /api/chat` (SSE: `text` chunks, `restart`, `error`, `done`, `credits`; the large `trace` event is dropped as
+it streams). The prompt is `fplLadCaptainQuestion(event)`. A stored token rejected with 401/403 → a new guest is
+created once and its token returned. Errors: `FplLadOutOfCreditsError` (HTTP 402, `balance`), everything else
+`FplLadUpstreamError` (`status` when HTTP). 90 s overall timeout plus the caller's `signal`. Tokens are never
+logged or put in error messages. `parseCaptainAnswer` returns the first "Name (Club)" pair (also "Name - Club"
+or a bare 1–3 word name with `club: null`), tolerating markdown, emoji, lead-in words, lowercase and Hebrew.
