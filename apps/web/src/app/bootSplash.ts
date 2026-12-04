@@ -40,6 +40,8 @@ export const BOOT_SPLASH_CSS = [
   `${S} .bs-dots i{width:8px;height:8px;border-radius:50%;background:currentColor;opacity:.35;animation:bs-pulse 1.2s ease-in-out infinite}`,
   `${S} .bs-dots i:nth-child(2){opacity:.6;animation-delay:.2s}`,
   `${S} .bs-dots i:nth-child(3){opacity:.9;animation-delay:.4s}`,
+  // Once booted the splash is hidden: stop the dots so nothing keeps animating (battery / CPU).
+  `:root[data-booted] ${S} .bs-dots i{animation:none}`,
   `@keyframes bs-pulse{0%,100%{opacity:.3}50%{opacity:1}}`,
   `${S} .bs-credit{position:absolute;inset-inline:0;inset-block-end:max(42px,calc(env(safe-area-inset-bottom) + 8px));text-align:center;direction:ltr;font-size:12.5px;font-weight:500;letter-spacing:.6px;opacity:.55}`,
   // Reduced motion: static dots (the staggered opacities above) and no fade; the safety hide stays (0 s long).
