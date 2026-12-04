@@ -320,6 +320,11 @@ export class HotData {
     this.community.invalidate();
   }
 
+  /** The community vote's tally only (votes, results): the feed head is unaffected. */
+  invalidateCommunityVotes(): void {
+    this.community.invalidateVotes();
+  }
+
   /**
    * `policy` for a hot key whose stored copy is kept current by this process's writes: a copy stored right after
    * boot (a deploy's old instance may still take a write) is fresh for `bootFreshMs` only (DriftTtl).

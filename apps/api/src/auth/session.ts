@@ -7,7 +7,13 @@ import { generateSessionToken, hashToken } from './tokens.js';
 
 /** Sliding expiry: every authenticated request pushes expiry to now + 1 year. */
 export const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
-/** The sliding-expiry DB write happens at most once per hour per session. */
+/**
+ * The sliding-expiry DB write (lastUsedAt / expiresAt) only happens when the session row is read from the database
+ * and its last touch is at least this old. Reads are served from the session cache, so for a fan who only polls the
+ * row is read (and touched) when the cached copy ages out: about every SESSION_CACHE_TTL_MS (6 h), or
+ * SESSION_BOOT_CACHE_TTL_MS for copies cached in the first 10 min of uptime. Writes and admin routes always read the
+ * row, so for them this interval is the real bound. Either way the 1-year expiry keeps sliding.
+ */
 export const SESSION_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
 /**
  * A resolved session is reused from memory for this long by GET/HEAD requests (every poll carries the bearer
@@ -161,7 +167,7 @@ export function createAuth(ctx: AppContext): Auth {
     })();
   }
 
-  /** Expiry (expired → deleted, null) and the hourly sliding-expiry touch of a session row read with its user. */
+  /** Expiry (expired → deleted, null) and the sliding-expiry touch (SESSION_TOUCH_INTERVAL_MS) of a session row read with its user. */
   async function finish(session: Session & { user: User }): Promise<AuthContext | null> {
     const now = ctx.clock.now();
     if (session.expiresAt.getTime() <= now.getTime()) {

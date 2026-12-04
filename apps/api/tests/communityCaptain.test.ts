@@ -593,8 +593,14 @@ describe('banned voters and late applies', () => {
   it('a banned fan’s earlier vote does not count (winner, tie, voters, admin tally)', async () => {
     const users = await castVotes([1, 2, 2]);
     // Without the ban: player 2 leads. Ban both of its voters but one: 1 vs 2 is a tie.
-    await prisma.user.update({ where: { id: users[2]!.user.id }, data: { bannedAt: new Date() } });
     const admin = await adminToken(app, prisma);
+    const ban = await app.inject({
+      method: 'POST',
+      url: `/v1/admin/users/${users[2]!.user.id}/ban`,
+      headers: bearer(admin),
+      payload: { reason: 'spam' },
+    });
+    expect(ban.statusCode, ban.body).toBeLessThan(300);
     expect((await adminGet(admin)).tally).toEqual([
       { playerId: 1, votes: 1 },
       { playerId: 2, votes: 1 },

@@ -198,6 +198,47 @@ describe('community feed head cache', () => {
     expect(value.nextCursor).toBeNull();
   });
 
+  it('a write through a percent-encoded path still drops the head (matched on the route, not the raw URL)', async () => {
+    afterBoot();
+    const ann = await registerUser(app, fpl, 501, 'Ann');
+    const ben = await registerUser(app, fpl, 502, 'Ben');
+    expect((await feed(ben.token)).items).toEqual([]);
+    const created = await call('POST', '/v1/%63ommunity/posts', ann.token, { text: 'encoded' });
+    expect(created.statusCode, created.body).toBe(201);
+    expect((await feed(ben.token)).items.map((p) => p.text)).toEqual(['encoded']);
+    const id = (created.json() as { id: string }).id;
+    expect((await call('PUT', `/v1/c%6Fmmunity/posts/${id}/like`, ben.token)).statusCode).toBe(200);
+    expect((await feed(ann.token)).items[0]?.likeCount).toBe(1);
+  });
+
+  it('a captain vote or an admin write that cannot change the feed keeps the head', async () => {
+    clock.advance(Date.parse('2026-10-28T12:00:00.000Z') - clock.now().getTime());
+    fpl.bootstrap = { ...makeBootstrap(12, 13), events: makeEvents(12, 11) };
+    afterBoot();
+    const ann = await registerUser(app, fpl, 501, 'Ann');
+    const ben = await registerUser(app, fpl, 502, 'Ben');
+    const admin = await adminToken(app, setup);
+    await createPost(app, ann.token, { text: 'hi' });
+    // Ben only reads (a writer's own session is re-read on their next request).
+    await feed(ben.token);
+    expect((await counted(() => feed(ben.token))).queries).toBe(0);
+
+    const playerId = fpl.bootstrap.players[0]?.id ?? 0;
+    expect((await call('PUT', '/v1/community-captain', ann.token, { event: 12, playerId })).statusCode).toBe(
+      200,
+    );
+    expect((await counted(() => feed(ben.token))).queries).toBe(0);
+
+    const settings = await app.inject({ method: 'GET', url: '/v1/admin/settings', headers: bearer(admin) });
+    const saved = await call('PUT', '/v1/admin/settings', admin, settings.json() as object);
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect((await counted(() => feed(ben.token))).queries).toBe(0);
+
+    // A user / moderation write still drops it.
+    expect((await call('PATCH', '/v1/me', ann.token, { name: 'Annie' })).statusCode).toBe(200);
+    expect((await feed(ben.token)).items[0]?.author.name).toBe('Annie');
+  });
+
   it('a banned author stays on the feed as before; the ban applies to their writes at once', async () => {
     afterBoot();
     const ann = await registerUser(app, fpl, 501, 'Ann');

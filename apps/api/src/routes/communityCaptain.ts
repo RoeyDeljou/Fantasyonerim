@@ -169,7 +169,7 @@ export function communityCaptainRoutes(
     });
     // The voters count may have changed too: drop the tally before the state below is read.
     ctx.hot.community.setMyVote(body.event, user.id, body.playerId);
-    ctx.hot.invalidateCommunity();
+    ctx.hot.invalidateCommunityVotes();
     reply.header('cache-control', CACHE_CONTROL.private).header('vary', 'authorization');
     return stateFor(user.id);
   });

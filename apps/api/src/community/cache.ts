@@ -63,6 +63,11 @@ export class CommunityCache {
     this.tallies.clear();
   }
 
+  /** After a write that can only change the vote (a vote, a resolved result): the feed head stays. */
+  invalidateVotes(): void {
+    this.tallies.clear();
+  }
+
   /** After the viewer liked/unliked, blocked/unblocked, or their account changed. */
   forgetViewer(userId: string): void {
     this.blocks.delete(userId);

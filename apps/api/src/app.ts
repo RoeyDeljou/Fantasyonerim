@@ -3,7 +3,7 @@ import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
 import type { ApiError, ApiErrorCode } from '@fant/shared';
-import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyServerOptions } from 'fastify';
 import { ZodError } from 'zod';
 import { createAuth } from './auth/session.js';
 import { systemClock, type AppConfig, type AppContext, type Clock, type RateLimitConfig } from './context.js';
@@ -250,12 +250,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
 
   // Any successful admin write (settings, captain battle, integrations, news moderation) can change the shared
   // hot responses: drop them before the response goes out, so the admin's next read is already fresh.
+  // Paths are matched on the route that handled the request (Fastify decodes `%63ommunity` before routing).
   app.addHook('onSend', async (request, reply, payload) => {
-    if (
-      request.method !== 'GET' &&
-      reply.statusCode < 400 &&
-      /^\/v1\/(admin|integrations)\//.test(request.url)
-    ) {
+    if (request.method === 'GET' || request.method === 'HEAD') return payload;
+    const path = routePath(request);
+    if (reply.statusCode < 400 && /^\/v1\/(admin|integrations)\//.test(path)) {
       ctx.hot.invalidateConfig();
       ctx.hot.invalidateNews();
       // The job runner's cached settings / integration rows (its DB-free checks read them).
@@ -265,11 +264,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     // likes, comments, names, avatars, roles, bans, account deletion): their in-memory copies are re-read on the
     // next poll, which is answered from memory until then (community/cache.ts).
     if (
-      request.method !== 'GET' &&
-      request.method !== 'HEAD' &&
       // A 5xx may follow a committed write (e.g. a failed image purge after a delete); 4xx changed nothing.
       (reply.statusCode < 400 || reply.statusCode >= 500) &&
-      /^\/v1\/(community|me|admin)([/?-]|$)/.test(request.url)
+      changesCommunity(path)
     ) {
       ctx.hot.invalidateCommunity();
     }
@@ -354,4 +351,32 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   internalRoutes(app, ctx, jobs);
 
   return app;
+}
+
+/**
+ * The path pattern of the route that handled `request` (e.g. `/v1/community/posts/:id`): Fastify routes on the
+ * decoded path, so the raw `request.url` may be spelled differently (`/v1/%63ommunity/posts`). Unrouted requests
+ * (404s) fall back to the decoded pathname.
+ */
+export function routePath(request: FastifyRequest): string {
+  const pattern = request.routeOptions.url;
+  if (pattern !== undefined && pattern !== '') return pattern;
+  const raw = request.url.split('?', 1)[0] ?? '';
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Admin writes that can't change anything the community feed or vote tally shows (the vote route and the captain
+ * result drop the tally themselves). Everything else under these prefixes invalidates: when in doubt, invalidate.
+ */
+const COMMUNITY_NEUTRAL_WRITES =
+  /^\/v1\/(admin\/(settings|news|push|integrations|invites|captain-battle|community-captain|broadcast|me\/password)|admin-invites\/|community-captain$|me\/notification-prefs$)/;
+
+/** Whether a successful (or 5xx) non-GET to `path` may have changed the community feed head or vote tally. */
+export function changesCommunity(path: string): boolean {
+  return /^\/v1\/(community|me|admin)([/-]|$)/.test(path) && !COMMUNITY_NEUTRAL_WRITES.test(path);
 }

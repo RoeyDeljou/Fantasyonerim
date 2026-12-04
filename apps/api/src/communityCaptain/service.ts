@@ -206,6 +206,6 @@ export function invalidateCaptainCaches(ctx: Pick<AppContext, 'hot'>): void {
   ctx.hot.invalidateConfig();
   ctx.hot.cache.invalidate(SEASON_CAPTAINS_HOT_PREFIX);
   ctx.hot.cache.invalidate(COMMUNITY_CAPTAIN_HOT_KEY);
-  // The vote's voters count / result copies (community/cache.ts).
-  ctx.hot.invalidateCommunity();
+  // The vote's voters count / result copies (community/cache.ts); the feed head doesn't show the vote.
+  ctx.hot.invalidateCommunityVotes();
 }
