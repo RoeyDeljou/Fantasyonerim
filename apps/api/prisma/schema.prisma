@@ -171,6 +171,9 @@ model GameweekRoundup {
   /// Builder version (ROUNDUP_BUILD_VERSION in src/league/roundup.ts). The job rebuilds rows older than the current
   /// version and replaces them atomically; the old row is served until then.
   buildVersion  Int      @default(1)
+  /// Built before FPL marked the GW data-checked (every fixture finished, bonus confirmed): the job rebuilds it once
+  /// FPL's check is in, replacing it atomically.
+  preCheck      Boolean  @default(false)
 
   @@unique([leagueId, event])
 }

@@ -1,7 +1,7 @@
 import { AdminCommunityCaptainSchema, CommunityCaptainStateSchema } from '@fant/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { makeBootstrap, makeEvents, type FakeFplService } from './fakeFpl.js';
+import { makeBootstrap, makeEvents, makeFixture, type FakeFplService } from './fakeFpl.js';
 import { FakePushProvider, subscribe } from './fakes.js';
 import {
   adminToken,
@@ -149,6 +149,32 @@ describe('window and target GW', () => {
       opensAfterEvent: 12,
       result: null,
     });
+  });
+
+  it('opens the next GW as soon as every fixture of the locked GW is over, before FPL flags it finished', async () => {
+    pastDeadline(); // GW12 in progress (FPL: not finished), GW13 next
+    const [fan] = await fans(1);
+    const admin = await adminToken(app, prisma);
+    // Mid-GW: one match still being played → nothing changes.
+    fpl.fixtures = [makeFixture(1, 12, 'finished'), makeFixture(2, 12, 'live')];
+    expect((await getState(fan!.token)).state).toMatchObject({ event: 12, status: 'locked' });
+    expect((await vote(fan!.token, { event: 13, playerId: 1 })).statusCode).toBe(409);
+    expect((await adminGet(admin)).event).toBe(12);
+
+    // Final whistle of the last match (bonus not confirmed yet): GW13 opens and the screen moves on at once.
+    fpl.fixtures = [makeFixture(1, 12, 'finished'), makeFixture(2, 12, 'finished_provisional')];
+    expect(fpl.bootstrap.events.find((e) => e.id === 12)?.finished).toBe(false);
+    expect((await getState(fan!.token)).state).toMatchObject({
+      event: 13,
+      status: 'open',
+      opensAfterEvent: 12,
+      result: null,
+    });
+    expect((await vote(fan!.token, { event: 13, playerId: 1 })).statusCode).toBe(200);
+    expect(await adminGet(admin)).toMatchObject({ event: 13, status: 'open', totalVotes: 1 });
+    // The GW13 deadline still locks it as before.
+    clock.advance(Date.parse('2026-11-07T10:00:00.000Z') - clock.now().getTime());
+    expect((await vote(fan!.token, { event: 13, playerId: 2 })).statusCode).toBe(409);
   });
 
   it('the previous GW in progress is shown locked before the next one opens', async () => {

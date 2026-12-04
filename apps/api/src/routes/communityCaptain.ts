@@ -5,6 +5,7 @@ import {
   CommunityCaptainVoteBodySchema,
   FplPlayerIdSchema,
   type AdminCommunityCaptain,
+  type Bootstrap,
   type CommunityCaptainState,
   type Gameweek,
 } from '@fant/shared';
@@ -23,6 +24,7 @@ import {
 } from '../communityCaptain/service.js';
 import { RESOLVE_GRACE_MS, displayWindow, targetWindow, windowOf } from '../communityCaptain/window.js';
 import { requireWriter } from '../community/guard.js';
+import { eventsWithOver } from '../gwOver.js';
 import type { AppContext } from '../context.js';
 import { badRequest, conflict, notFound } from '../errors.js';
 import { CACHE_CONTROL, sendHot } from '../perf/http.js';
@@ -46,11 +48,22 @@ export function communityCaptainRoutes(
 ): void {
   const { prisma } = ctx;
 
+  /**
+   * The GW list the vote window reads: `finished` = over (gwOver.ts), so GW N opens — and the screen moves on from
+   * GW N-1 — as soon as GW N-1's last match has ended, not when FPL gets round to flagging it finished.
+   */
+  async function voteEvents(bootstrap: Bootstrap, nowMs: number) {
+    return eventsWithOver(ctx.fpl, bootstrap, nowMs, (err, event) =>
+      app.log.info({ err, event }, 'community captain: fixtures unavailable, using FPL finished flag'),
+    );
+  }
+
   /** The part of the state that is the same for everybody. */
   async function sharedState(): Promise<SharedState> {
     const now = ctx.clock.now();
     const bootstrap = await ctx.fpl.getBootstrap();
-    const target = displayWindow(bootstrap.events, now.getTime());
+    const events = await voteEvents(bootstrap, now.getTime());
+    const target = displayWindow(events, now.getTime());
     if (target === null) {
       return {
         event: null,
@@ -119,9 +132,10 @@ export function communityCaptainRoutes(
     const body = parseInput(CommunityCaptainVoteBodySchema, request.body);
     const now = ctx.clock.now();
     const bootstrap = await ctx.fpl.getBootstrap();
-    const target = targetWindow(bootstrap.events, now.getTime());
+    const events = await voteEvents(bootstrap, now.getTime());
+    const target = targetWindow(events, now.getTime());
     if (target === null || body.event !== target.event) {
-      const asked = windowOf(bootstrap.events, body.event, now.getTime());
+      const asked = windowOf(events, body.event, now.getTime());
       if (asked === null) throw badRequest(`Gameweek ${body.event} does not exist`);
       if (asked.status === 'locked') {
         throw conflict(`Voting for gameweek ${body.event} is closed: its deadline has passed`);
@@ -154,10 +168,9 @@ export function communityCaptainRoutes(
   async function adminView(event: Gameweek | null): Promise<AdminCommunityCaptain> {
     const now = ctx.clock.now();
     const bootstrap = await ctx.fpl.getBootstrap();
+    const events = await voteEvents(bootstrap, now.getTime());
     const window =
-      event === null
-        ? displayWindow(bootstrap.events, now.getTime())
-        : windowOf(bootstrap.events, event, now.getTime());
+      event === null ? displayWindow(events, now.getTime()) : windowOf(events, event, now.getTime());
     if (window === null) {
       if (event !== null) throw notFound(`Gameweek ${event} does not exist`);
       return serialize(
@@ -210,12 +223,12 @@ export function communityCaptainRoutes(
       const body = parseInput(AdminCommunityCaptainResolveBodySchema, request.body);
       const now = ctx.clock.now();
       const bootstrap = await ctx.fpl.getBootstrap();
-      const asked = windowOf(bootstrap.events, body.event, now.getTime());
+      const events = await voteEvents(bootstrap, now.getTime());
+      const asked = windowOf(events, body.event, now.getTime());
       if (asked === null) throw notFound(`Gameweek ${body.event} does not exist`);
-      const target = targetWindow(bootstrap.events, now.getTime());
+      const target = targetWindow(events, now.getTime());
       const current =
-        target?.event === asked.event ||
-        displayWindow(bootstrap.events, now.getTime())?.event === asked.event;
+        target?.event === asked.event || displayWindow(events, now.getTime())?.event === asked.event;
       const recent = asked.status === 'locked' && now.getTime() - asked.deadlineMs <= RESOLVE_GRACE_MS;
       if (!current && !recent) {
         throw badRequest(

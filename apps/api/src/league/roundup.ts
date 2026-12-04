@@ -28,6 +28,7 @@ import {
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { isFplNotFound } from '../fplErrors.js';
+import { overGameweeks } from '../gwOver.js';
 import { kindFromDb } from './captains.js';
 import { allStandingRows, fetchAllPages } from './pages.js';
 
@@ -53,7 +54,10 @@ export const FRESH: FplReadOptions = { fresh: true };
  */
 export const ROUNDUP_BUILD_VERSION = 3;
 
-/** Build a GW only this long after we first saw it `finished && dataChecked` (history cache TTL, 5 min). */
+/**
+ * Build a GW only this long after we first saw it buildable — and rebuild a pre-check roundup only this long after
+ * we first saw FPL's data check (history cache TTL, 5 min).
+ */
 export const ROUNDUP_BUILD_DELAY_MS = FPL_CACHE_TTL.history;
 /**
  * FPL requests one job run may spend (≈ 2 per member for history + transfers, then 1 per member per GW for
@@ -76,6 +80,34 @@ export function officialEvents(bootstrap: Bootstrap): Gameweek[] {
     .filter((e) => e.finished && e.dataChecked)
     .map((e) => e.id)
     .sort((a, b) => b - a);
+}
+
+export interface RoundupEvents {
+  /** The GWs whose roundup can be built, newest first: FPL made them official, or every fixture is `finished`. */
+  events: Gameweek[];
+  /** Those of `events` FPL hasn't marked finished + data-checked yet: built "pre-check", rebuilt once it has. */
+  preCheck: Set<Gameweek>;
+}
+
+/**
+ * The GWs whose roundup can be built (gwOver.ts, `final` level): the official ones, plus a GW whose every fixture is
+ * `finished` (bonus confirmed per fixture) before FPL flips event.finished / data_checked — hours later on a quick
+ * turnaround. Fixtures are read (FplService cache) only for a started GW not official yet. Never mid-match: a GW
+ * with any fixture not finished is left out.
+ */
+export async function roundupEvents(
+  fpl: Pick<FplService, 'getFixtures'>,
+  bootstrap: Bootstrap,
+  nowMs: number,
+  onError?: (err: unknown, event: Gameweek) => void,
+): Promise<RoundupEvents> {
+  const official = new Set<Gameweek>(officialEvents(bootstrap));
+  // Fixture-level check only for GWs not official yet (overGameweeks treats `finished` as over: that's fine here,
+  // FPL marks a GW finished only after every fixture is).
+  const notOfficial = { events: bootstrap.events.filter((e) => !official.has(e.id)) };
+  const over = await overGameweeks(fpl, notOfficial, nowMs, 'final', onError);
+  const preCheck = new Set<Gameweek>(over);
+  return { events: [...official, ...over].sort((a, b) => b - a), preCheck };
 }
 
 /** The latest GW the picker may open: FPL's current GW (next before the season starts). */
@@ -235,6 +267,8 @@ export async function buildRoundups(
   leagueId: FplLeagueId,
   bootstrap: Bootstrap,
   events: readonly Gameweek[],
+  /** GWs of `events` built before FPL's data check (stored `preCheck`, rebuilt by the job once the check is in). */
+  preCheck: ReadonlySet<Gameweek> = new Set(),
 ): Promise<RoundupBuildResult> {
   const { prisma, fpl } = deps;
   if (events.length === 0) return { built: [], remaining: 0 };
@@ -252,7 +286,8 @@ export async function buildRoundups(
       }))
     : [];
 
-  const newestOfficial = officialEvents(bootstrap)[0];
+  // The newest buildable GW (official, or every fixture finished before FPL's data check).
+  const newestOfficial = [...officialEvents(bootstrap), ...preCheck].sort((a, b) => b - a)[0];
   const built: Gameweek[] = [];
   for (const event of batch) {
     const playerPoints = await fpl.getEventPoints(event, FRESH);
@@ -306,10 +341,19 @@ export async function buildRoundups(
       captainPoints,
       builtAt: deps.now(),
       buildVersion: ROUNDUP_BUILD_VERSION,
+      preCheck: preCheck.has(event),
     };
     const stored = await prisma.$transaction(async (tx) => {
+      // A pre-check row is also replaced by the build after FPL's check (never the other way round).
       await tx.gameweekRoundup.deleteMany({
-        where: { leagueId, event, buildVersion: { lt: ROUNDUP_BUILD_VERSION } },
+        where: {
+          leagueId,
+          event,
+          OR: [
+            { buildVersion: { lt: ROUNDUP_BUILD_VERSION } },
+            ...(preCheck.has(event) ? [] : [{ preCheck: true }]),
+          ],
+        },
       });
       return tx.gameweekRoundup.createMany({ data: [data], skipDuplicates: true });
     });

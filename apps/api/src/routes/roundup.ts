@@ -17,10 +17,10 @@ import { badRequest } from '../errors.js';
 import {
   currentRoundupEvent,
   effectiveCaptain,
-  officialEvents,
   readCaptainPoints,
   readRoundup,
   ROUNDUP_HOT_PREFIX,
+  roundupEvents,
   sortCaptains,
 } from '../league/roundup.js';
 import { computeSeasonCaptains, SEASON_CAPTAINS_HOT_PREFIX } from '../league/seasonCaptains.js';
@@ -164,7 +164,13 @@ export function roundupRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth)
     if (query.event !== undefined && query.event > current) {
       throw badRequest(`event: must be between 1 and ${current} (the current gameweek)`);
     }
-    const official = officialEvents(bootstrap);
+    // Buildable GWs: official, or every fixture finished before FPL's data check (rebuilt once it's in).
+    const { events: official } = await roundupEvents(
+      ctx.fpl,
+      bootstrap,
+      ctx.clock.now().getTime(),
+      (err, gw) => request.log.info({ err, event: gw }, 'roundup: fixtures unavailable, using FPL flags'),
+    );
     const event = query.event ?? official[0] ?? current;
     const events = Array.from({ length: current }, (_, i) => GameweekSchema.parse(i + 1));
     const viewer = await auth.resolve(request);

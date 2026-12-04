@@ -1,11 +1,18 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CaptainBattleSchema } from '@fant/shared';
+import { CaptainBattleConfigSchema, CaptainBattleSchema } from '@fant/shared';
 import { PrismaClient } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { makeBootstrap, makePicks, upstreamDown, type FakeFplService } from './fakeFpl.js';
+import {
+  makeBootstrap,
+  makeEvents,
+  makeFixture,
+  makePicks,
+  upstreamDown,
+  type FakeFplService,
+} from './fakeFpl.js';
 import {
   adminToken,
   bearer,
@@ -202,6 +209,76 @@ describe('GET /v1/captain-battle', () => {
     const saved = await getBattle();
     // Only the virtual, never-picked FPL Lad row has no player.
     expect(saved.rows.filter((r) => r.playerId === null).map((r) => r.kind)).toEqual(['fpl_lad']);
+  });
+
+  it('moves to the next GW as soon as every fixture of the current GW is over (FPL still says not finished)', async () => {
+    fpl.bootstrap = { ...makeBootstrap(9, 10), events: makeEvents(9, 8) }; // GW9 current, not finished
+    fpl.addEntry(777);
+    fpl.picks.set('777:9', makePicks(777, 9, 4, 2));
+    await configureBattle(9, [
+      { label: "Dor's team", source: 'entry', entryId: 777, kind: 'custom' },
+      { label: 'FPL Lad', source: 'player', playerId: 4, kind: 'fpl_lad' },
+    ]);
+    const token = await adminToken(app, prisma, 'battle-admin');
+    const adminConfig = async () => {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/captain-battle',
+        headers: bearer(token),
+      });
+      expect(res.statusCode).toBe(200);
+      return CaptainBattleConfigSchema.parse(res.json());
+    };
+
+    // Mid-GW (one match still live): unchanged, GW9 with its picks.
+    fpl.fixtures = [makeFixture(1, 9, 'finished'), makeFixture(2, 9, 'live')];
+    let battle = await getBattle();
+    expect(battle.event).toBe(9);
+    expect(battle.rows.find((r) => r.label === "Dor's team")?.playerId).toBe(4);
+    expect((await adminConfig()).event).toBe(9);
+
+    // Last final whistle: the board shows GW10. Linked teams are hidden until the deadline (picks 404), the
+    // hand-picked rows wait for this GW's pick.
+    fpl.fixtures = [makeFixture(1, 9, 'finished'), makeFixture(2, 9, 'finished_provisional')];
+    clock.advance(HOT_POLICY.live.freshMs + HOT_POLICY.live.staleMs);
+    battle = await getBattle();
+    expect(battle.event).toBe(10);
+    expect(battle.rows.map((r) => [r.label, r.source, r.playerId, r.captainPoints])).toEqual([
+      ['Community captain', 'player', null, 0],
+      ["Dor's captain", 'player', null, 0],
+      ["Moshe's captain", 'player', null, 0],
+      ["Dor's team", 'entry', null, 0],
+      ['FPL Lad', 'player', null, 0],
+    ]);
+    expect(fpl.calls).toContain('getEntryPicks:777:10');
+
+    // The admin editor opens on GW10 right away, carried over from GW9.
+    const config = await adminConfig();
+    expect(config.event).toBe(10);
+    expect(
+      config.entries.map((e) => [e.label, e.source, e.source === 'player' ? e.playerId : e.entryId]),
+    ).toEqual([
+      ['Community captain', 'player', null],
+      ["Dor's captain", 'player', 2],
+      ["Moshe's captain", 'player', 3],
+      ["Dor's team", 'entry', 777],
+      ['FPL Lad', 'player', null],
+    ]);
+    // Saving it creates GW10's battle, shown at once.
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/v1/admin/captain-battle',
+      headers: bearer(token),
+      payload: {
+        ...config,
+        entries: config.entries.map((e) => (e.kind === 'fpl_lad' ? { ...e, playerId: 1 } : e)),
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    battle = await getBattle();
+    expect(battle.event).toBe(10);
+    expect(battle.rows.find((r) => r.kind === 'fpl_lad')?.playerId).toBe(1);
+    expect((await adminConfig()).event).toBe(10);
   });
 
   it('the signed-in fan row also follows the current GW', async () => {

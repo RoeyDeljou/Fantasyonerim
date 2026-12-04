@@ -5,6 +5,7 @@ import { FplNotFoundError, FplUnavailableError } from '@fant/fpl';
 import {
   makeBootstrap,
   makeEvents,
+  makeFixture,
   makeHistory,
   makePicks,
   makeTransfer,
@@ -538,6 +539,81 @@ describe('gameweek_roundup job', () => {
         [12, 2, 2],
         [13, 3, null],
       ]);
+    });
+  });
+
+  describe('before FPL data-checks the GW', () => {
+    it('builds once every fixture is finished (never mid-match / before bonus), rebuilds once when the check flips', async () => {
+      seedLeague(); // current GW3 (FPL: not finished), GWs 1–2 official
+      await setLeague(LEAGUE);
+      await buildAll();
+      expect(await storedEvents()).toEqual([1, 2]);
+
+      // A match still live, then every whistle blown but one bonus unconfirmed: GW3 is not built.
+      for (const last of ['live', 'finished_provisional'] as const) {
+        fpl.fixtures = [makeFixture(31, 3, 'finished'), makeFixture(32, 3, last)];
+        clock.advance(ROUNDUP_BUILD_DELAY_MS);
+        expect(await runJob()).toBe('ok');
+        expect(await storedEvents()).toEqual([1, 2]);
+        expect((await getRoundup('?event=3')).body.status).toBe('pending');
+      }
+
+      // Every fixture finished (bonus confirmed): buildable now, after the usual delay; FPL still hasn't checked it.
+      fpl.fixtures = [makeFixture(31, 3, 'finished'), makeFixture(32, 3, 'finished')];
+      expect(fpl.bootstrap.events.find((e) => e.id === 3)).toMatchObject({
+        finished: false,
+        dataChecked: false,
+      });
+      let { body } = await getRoundup();
+      expect([body.event, body.status]).toEqual([3, 'building']);
+      expect(await runJob()).toBe('ok');
+      expect(await storedEvents()).toEqual([1, 2]);
+      clock.advance(ROUNDUP_BUILD_DELAY_MS);
+      expect(await runJob()).toBe('ok');
+      expect(await storedEvents()).toEqual([1, 2, 3]);
+      const pre = await prisma.gameweekRoundup.findFirstOrThrow({ where: { event: 3 } });
+      expect(pre.preCheck).toBe(true);
+      ({ body } = await getRoundup());
+      expect([body.event, body.status]).toEqual([3, 'ready']);
+      expect(body.table.find((r) => r.entryId === 11)?.eventPoints).toBe(40);
+      // The season leaderboard already counts it.
+      const season = await app.inject({ method: 'GET', url: '/v1/league/season-captains' });
+      expect(season.statusCode).toBe(200);
+
+      // Idempotent while FPL hasn't checked it: nothing rebuilt.
+      clock.advance(ROUNDUP_BUILD_DELAY_MS);
+      fpl.calls = [];
+      expect(await runJob()).toBe('ok');
+      expect(fpl.calls.filter((c) => c.startsWith('getEntry'))).toEqual([]);
+      expect(await prisma.gameweekRoundup.findFirstOrThrow({ where: { event: 3 } })).toEqual(pre);
+
+      // FPL's data check lands (with a late correction to team 11's GW3 points): rebuilt once, after the delay,
+      // replacing the pre-check row; the route's cached copy is dropped.
+      fpl.histories.set(
+        11,
+        makeHistory(11, [
+          { event: 1, points: 60 },
+          { event: 2, points: 70, transfersMade: 1 },
+          { event: 3, points: 42 },
+        ]),
+      );
+      setBootstrap(3, 3);
+      expect(await runJob()).toBe('ok');
+      expect((await prisma.gameweekRoundup.findFirstOrThrow({ where: { event: 3 } })).preCheck).toBe(true);
+      clock.advance(ROUNDUP_BUILD_DELAY_MS);
+      expect(await runJob()).toBe('ok');
+      const rows = await prisma.gameweekRoundup.findMany({ where: { event: 3 } });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.preCheck).toBe(false);
+      expect(rows[0]?.builtAt.getTime()).toBeGreaterThan(pre.builtAt.getTime());
+      ({ body } = await getRoundup('?event=3'));
+      expect(body.table.find((r) => r.entryId === 11)?.eventPoints).toBe(42);
+
+      // Done: no further rebuild.
+      clock.advance(ROUNDUP_BUILD_DELAY_MS);
+      fpl.calls = [];
+      expect(await runJob()).toBe('ok');
+      expect(fpl.calls.filter((c) => c.startsWith('getEntry'))).toEqual([]);
     });
   });
 

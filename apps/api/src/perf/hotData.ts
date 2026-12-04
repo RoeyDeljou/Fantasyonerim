@@ -35,6 +35,7 @@ import { DEFAULT_CAPTAIN_LABELS, kindFromDb, PERMANENT_KINDS } from '../league/c
 import { leagueNewEntryIds } from '../league/newEntries.js';
 import { fetchAllPages, LEAGUE_MAX_PAGES } from '../league/pages.js';
 import { DbUnavailableError, isDbUnavailableError } from '../db/outage.js';
+import { battleGameweek } from '../gwOver.js';
 import {
   derivedSocials,
   derivedSocialsFrom,
@@ -572,13 +573,16 @@ export class HotData {
   }
 
   /**
-   * The GW the battle is shown for: FPL's current GW (or the next before the season's first deadline), unless
-   * the admin saved the battle for a later GW. FPL unavailable → the saved GW.
+   * The GW the battle is shown for: FPL's current GW — the next one as soon as the current GW is over (gwOver.ts),
+   * or before the season's first deadline — unless the admin saved the battle for a later GW. FPL unavailable →
+   * the saved GW.
    */
-  private async battleEvent(saved: Gameweek): Promise<Gameweek> {
+  async battleEvent(saved: Gameweek): Promise<Gameweek> {
     try {
       const bootstrap = await this.deps.fpl.getBootstrap();
-      const current = bootstrap.currentEvent ?? bootstrap.nextEvent;
+      const current = await battleGameweek(this.deps.fpl, bootstrap, (err, event) =>
+        this.log?.info({ err, event }, 'captain battle: fixtures unavailable, using FPL current gameweek'),
+      );
       return current === null || current < saved ? saved : current;
     } catch (err) {
       this.log?.info({ err }, 'captain battle: bootstrap unavailable, using the saved gameweek');

@@ -4,6 +4,7 @@ import {
   CaptainBattleConfigSchema,
   ChangePasswordBodySchema,
   CreateAdminBodySchema,
+  GameweekSchema,
 } from '@fant/shared';
 import { mapWithConcurrency } from '@fant/fpl';
 import { Prisma, type PrismaClient } from '@prisma/client';
@@ -110,7 +111,22 @@ export function adminRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth, p
       const battle = await getLatestBattle(prisma);
       // Explicit JSON null: Fastify would otherwise send an empty body for `null`.
       if (!battle) return reply.type('application/json').send('null');
-      return toBattleConfig(battle);
+      const config = toBattleConfig(battle);
+      // As soon as the GW is over the board shows the next GW (gwOver.ts): the editor opens on it too, carried over
+      // from the latest battle like the board shows it — team-linked rows keep their team, the permanent rows start
+      // "not picked yet", custom rows keep their player (the contract requires one). Saving creates that GW's battle.
+      const shown = await ctx.hot.battleEvent(GameweekSchema.parse(battle.event));
+      if (shown <= config.event) return config;
+      return serialize(
+        CaptainBattleConfigSchema,
+        {
+          event: shown,
+          entries: config.entries.map((e) =>
+            e.source === 'player' && e.kind !== 'custom' ? { ...e, playerId: null } : e,
+          ),
+        },
+        'CaptainBattleConfig',
+      );
     });
 
     admin.put('/v1/admin/captain-battle', async (request) => {

@@ -16,6 +16,11 @@ export interface VoteWindow {
   deadlineMs: number;
 }
 
+/*
+ * `events` here is the GW list with `finished` meaning "over" (gwOver.ts `eventsWithOver`): FPL's flag, or every
+ * fixture of the GW past the final whistle — FPL flips event.finished late. Pass raw bootstrap events only in tests.
+ */
+
 /**
  * The vote window of one GW: `locked` from its deadline on; else `open` when GW N-1 is finished (always for GW 1),
  * else `not_open`. Null when the GW is not in the bootstrap.
