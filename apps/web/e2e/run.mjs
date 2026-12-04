@@ -11,6 +11,7 @@
 //   4. runs the user journeys below at a 390×844 phone viewport and fails on any unexpected console error
 //
 // Env overrides: E2E_DB_NAME, E2E_DATABASE_URL, E2E_API_PORT, E2E_WEB_PORT, E2E_SKIP_BUILD=1, E2E_SKIP_DB_RESET=1, E2E_HEADED=1,
+// E2E_ONLY_SPLASH=1 (register, then only the launch-splash journeys; E2E_SPLASH_SHOTS=<dir> saves its first paint),
 // E2E_ONLY_UPDATES=1 (register, then only the app-update journeys), E2E_ONLY_ROUNDUP=1 (register, then only the
 // Gameweek Roundup + Season Captain Battle + captain-tag journeys; E2E_SEASON_SHOTS=<dir> saves the season / tag screenshots; E2E_ROUNDUP_SHOTS=<dir> saves their phone screenshots), E2E_DEBUG_DIR=<dir> (screenshot + text of every
 // open page when a journey fails), E2E_ONLY_TABBAR=1 (register, set the league via the API, then only the tab-bar
@@ -725,6 +726,12 @@ async function journeys(browser) {
     ).json();
     assert(me.email === EMAIL.tester, `registered email: ${me.email}`);
   });
+
+  await splashJourneys(browser, page);
+  if (process.env.E2E_ONLY_SPLASH) {
+    await user.close();
+    return;
+  }
 
   if (process.env.E2E_ONLY_UPDATES) {
     await updateJourneys(user);
@@ -7936,6 +7943,162 @@ async function outageJourneys(browser, userPage) {
   });
 
   await ctx.close();
+}
+
+// ---------- launch splash (app/bootSplash.ts) ----------
+/** The splash's state as rendered: shown or not, its colours, the credit's text and direction. */
+async function splashState(p) {
+  return p.evaluate(() => {
+    const el = document.getElementById('boot-splash');
+    if (!el) return null;
+    const cs = getComputedStyle(el);
+    const credit = el.querySelector('.bs-credit');
+    const root = getComputedStyle(document.documentElement);
+    return {
+      visible: cs.visibility === 'visible' && Number(cs.opacity) > 0,
+      bg: cs.backgroundColor,
+      ink: cs.color,
+      splashBg: root.getPropertyValue('--splash-bg').trim(),
+      theme: document.documentElement.dataset.theme,
+      credit: credit?.textContent ?? null,
+      creditDir: credit ? getComputedStyle(credit).direction : null,
+      pageDir: document.documentElement.dir,
+      credRect: credit?.getBoundingClientRect().bottom ?? 0,
+      vh: globalThis.innerHeight,
+    };
+  });
+}
+
+/** `#c7efd5` → `rgb(199, 239, 213)` (computed colours). */
+function rgbOf(hex) {
+  const n = parseInt(hex.replace('#', ''), 16);
+  return `rgb(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255})`;
+}
+
+async function splashJourneys(browser, userPage) {
+  const token = await userPage.evaluate(() => globalThis.localStorage.getItem('fant.token'));
+  const shots = process.env.E2E_SPLASH_SHOTS;
+
+  await step('launch splash: in the static HTML of every page, credit left-to-right', async () => {
+    for (const route of ['/', '/news/', '/community/', '/onboarding/', '/admin/']) {
+      const html = await (await globalThis.fetch(`${WEB}${route}`)).text();
+      const at = html.indexOf('<div id="boot-splash" aria-hidden="true">');
+      assert(at > 0, `${route}: no splash in the HTML`);
+      const splash = html.slice(at, html.indexOf('</div></div>', at));
+      assert(splash.includes('src="/brand/logo-320.png"'), `${route}: splash logo`);
+      assert(splash.includes('פנטזיונרים'), `${route}: splash name`);
+      assert(
+        /<div class="bs-credit" dir="ltr" lang="en">App by Roey Deljou<\/div>/.test(html.slice(at)),
+        `${route}: LTR credit`,
+      );
+      assert(/<style>#boot-splash\{/.test(html), `${route}: inline splash CSS in <head>`);
+    }
+    const html = await (await globalThis.fetch(`${WEB}/news/`)).text();
+    assert(
+      (html.match(/rel="apple-touch-startup-image"/g) ?? []).length >= 20,
+      'iPhone launch images linked in <head>',
+    );
+  });
+
+  // [system scheme, stored fant.theme, expected theme]
+  for (const [scheme, pref, theme] of [
+    ['light', null, 'light'],
+    ['dark', null, 'dark'],
+    ['light', 'dark', 'dark'], // the app's own setting wins over the system
+  ]) {
+    await step(
+      `launch splash: first paint, gone once the app is up (${theme}, system ${scheme})`,
+      async () => {
+        const ctx = await newContext(browser, { colorScheme: scheme });
+        await ctx.addInitScript(
+          ([tok, th]) => {
+            globalThis.localStorage.setItem('fant.token', tok);
+            if (th) globalThis.localStorage.setItem('fant.theme', th);
+          },
+          [token, pref],
+        );
+        // Hold the app's JavaScript back: what's on screen is the first paint of the static HTML.
+        let release;
+        const gate = new Promise((r) => (release = r));
+        await ctx.route(/\/_next\/static\/chunks\/.*\.js$/, async (r) => {
+          await gate;
+          await r.continue();
+        });
+        const p = await ctx.newPage();
+        watch(p, `splash-${theme}`);
+        await p.goto(`${WEB}/news/`, { waitUntil: 'domcontentloaded' });
+        await p.waitForFunction(() => document.querySelector('#boot-splash img')?.complete === true);
+        const first = await splashState(p);
+        assert(first?.visible, `splash shown before the app runs: ${JSON.stringify(first)}`);
+        assert(first.theme === theme, `theme ${first.theme}, expected ${theme}`);
+        assert(
+          first.bg === rgbOf(first.splashBg),
+          `splash background ${first.bg} is --splash-bg ${first.splashBg}`,
+        );
+        assert(first.bg === rgbOf(theme === 'dark' ? '#150a1f' : '#c7efd5'), `splash background ${first.bg}`);
+        assert(first.ink === rgbOf(theme === 'dark' ? '#c7efd5' : '#3d185b'), `splash text ${first.ink}`);
+        assert(first.credit === 'App by Roey Deljou', `credit: ${first.credit}`);
+        assert(
+          first.creditDir === 'ltr' && first.pageDir === 'rtl',
+          `credit ${first.creditDir} on ${first.pageDir}`,
+        );
+        assert(first.credRect <= first.vh - 42 + 0.5, `credit sits above the bottom edge: ${first.credRect}`);
+        await noHorizontalScroll(p, `splash ${theme}`);
+        if (shots && pref === null) {
+          await p.evaluate(() => document.fonts.ready);
+          await p.screenshot({ path: `${shots}/splash-${theme}.png` });
+        }
+        release();
+        await p.waitForFunction(() => document.documentElement.hasAttribute('data-booted'), null, {
+          timeout: 15_000,
+        });
+        await p.waitForFunction(
+          () => getComputedStyle(document.getElementById('boot-splash')).visibility === 'hidden',
+          null,
+          { timeout: 2_000 },
+        );
+        // The app underneath is usable: the tab bar takes the tap, not the (hidden) splash.
+        await p.getByRole('link', { name: 'קהילה' }).first().click({ timeout: 5_000 });
+        await p.waitForURL('**/community/');
+        await ctx.close();
+      },
+    );
+  }
+
+  await step('launch splash: never shown again on in-app navigation', async () => {
+    const ctx = await newContext(browser);
+    await ctx.addInitScript((tok) => globalThis.localStorage.setItem('fant.token', tok), token);
+    const p = await ctx.newPage();
+    watch(p, 'splash-nav');
+    await p.goto(`${WEB}/news/`);
+    await p.waitForFunction(
+      () => getComputedStyle(document.getElementById('boot-splash')).visibility === 'hidden',
+    );
+    // Every frame from here on: was the splash ever painted?
+    await p.evaluate(() => {
+      globalThis.__splashSeen = 0;
+      const tick = () => {
+        const cs = getComputedStyle(document.getElementById('boot-splash'));
+        if (cs.visibility !== 'hidden' || Number(cs.opacity) > 0) globalThis.__splashSeen++;
+        globalThis.requestAnimationFrame(tick);
+      };
+      globalThis.requestAnimationFrame(tick);
+    });
+    for (const [name, url] of [
+      ['קהילה', '**/community/'],
+      ['מיני ליג', '**/table/'],
+      ['חדשות', '**/news/'],
+    ]) {
+      await p.getByRole('link', { name }).first().click();
+      await p.waitForURL(url);
+    }
+    await p.getByRole('link', { name: 'פרופיל והגדרות' }).click();
+    await p.waitForURL('**/profile/');
+    await p.waitForTimeout(300);
+    const seen = await p.evaluate(() => globalThis.__splashSeen);
+    assert(seen === 0, `splash painted on ${seen} frames during in-app navigation`);
+    await ctx.close();
+  });
 }
 
 // ---------- main ----------

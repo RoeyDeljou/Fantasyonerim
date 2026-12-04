@@ -29,6 +29,8 @@ export function Providers({ children }: { children: ReactNode }) {
   const [queryClient] = useState(makeQueryClient);
 
   useEffect(() => {
+    // Hydrated (this runs after every screen's own effects): the launch splash fades out (app/bootSplash.ts).
+    document.documentElement.dataset.booted = '';
     const offWarmUp = wireWarmUp(); // start waking a sleeping API now (and on every resume)
     wireQueryFocus(); // resume → refetch stale data (also in the native shell)
     wireChunkErrorRecovery(); // web only, like the two below

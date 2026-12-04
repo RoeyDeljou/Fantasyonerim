@@ -8,6 +8,7 @@ npm run dev -w @fant/web        # http://localhost:3000 (API from NEXT_PUBLIC_AP
 npm run build -w @fant/web      # static export → apps/web/out
 npm run typecheck -w @fant/web
 npm run icons -w @fant/web      # regenerate PWA icons from public/brand/logo.png (outputs are committed)
+npm run splash -w @fant/web     # regenerate the iPhone launch images (public/splash/) from the built splash (after build)
 npm run e2e -w @fant/web        # end-to-end suite (below)
 ```
 
@@ -20,9 +21,18 @@ src/components/     AppShell (top bar + tab bar), ui primitives, BottomSheet, ic
 src/lib/            api.ts (typed client, every response parsed with @fant/shared), queries.ts (TanStack hooks,
                     live polling), tokenStore.ts (swappable token storage), session, theme, pwa
 src/i18n/           he.ts (defines the keys) + en.ts (type-checked against he) + useT()/useI18n()
-public/             manifest.webmanifest, sw.js (offline shell + push), icons/
+public/             manifest.webmanifest, sw.js (offline shell + push), icons/, splash/ (iPhone launch images)
 e2e/run.mjs         Playwright end-to-end suite
 ```
+
+## Launch splash
+
+`src/app/bootSplash.ts`: logo, name, pulsing dots and the "App by Roey Deljou" credit, full screen, in the static HTML
+of every page (inline CSS, `--splash-*` tokens of theme.css, no client JS). The app sets `data-booted` on `<html>` once
+hydrated (providers.tsx) and it fades out; it hides itself after 8 s if the app never boots; the root layout survives
+client navigations, so it shows on a page load only. The installed iPhone app gets the same picture as its launch image
+(`apple-touch-startup-image`, light + dark per screen size): `npm run splash` renders the built page with its JS held
+back and writes `public/splash/*.png` — rerun it after changing the splash or adding a screen to `STARTUP_DEVICES`.
 
 ## News, push, integrations (Phase 2)
 

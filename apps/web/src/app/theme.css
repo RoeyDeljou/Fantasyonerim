@@ -42,6 +42,10 @@
   --on-gold: #22102f; /* dark ink on gold, 9:1 */
   --logo-chip: #ffffff; /* light plate behind partner logos drawn for white (FPL Lad), both themes */
   --theme-color: #c7efd5;
+  /* Launch splash (app/bootSplash.ts) + the iPhone launch images drawn from it (public/splash/): mint, purple text */
+  --splash-bg: #c7efd5;
+  --splash-ink: #3d185b;
+  --splash-shadow: 0 8px 30px rgb(61 24 91 / 0.18);
   /* Instagram story-ring palette (brand-external, Instagram's own colours) + story viewer chrome */
   --story-ring-1: #feda75;
   --story-ring-2: #fa7e1e;
@@ -109,6 +113,9 @@
   --chip-label: rgb(21 10 31 / 0.88);
   --logo-chip: #ffffff;
   --theme-color: #150a1f;
+  --splash-bg: #150a1f;
+  --splash-ink: #c7efd5;
+  --splash-shadow: 0 8px 30px rgb(0 0 0 / 0.5);
   --story-ring-seen: #5a4370;
   --story-bg: #0d0614;
   --story-ink: #ffffff;
@@ -156,6 +163,9 @@
     --chip-label: rgb(21 10 31 / 0.88);
     --logo-chip: #ffffff;
     --theme-color: #150a1f;
+    --splash-bg: #150a1f;
+    --splash-ink: #c7efd5;
+    --splash-shadow: 0 8px 30px rgb(0 0 0 / 0.5);
     --story-ring-seen: #5a4370;
     --src-podcast: #8b5cf6; /* brighter than the purple surface; white glyph 4.2:1 */
     --src-podcast-text: #b89cff;
