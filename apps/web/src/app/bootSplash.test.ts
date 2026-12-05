@@ -10,6 +10,7 @@ import {
   startupImageUrl,
   startupImages,
 } from './bootSplash';
+import { SPLASH_IDLE_MS, SPLASH_MAX_MS, SPLASH_MIN_MS, releaseBootSplash } from './splashTiming';
 
 const WEB = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const themeCss = readFileSync(resolve(WEB, 'src/app/theme.css'), 'utf8');
@@ -104,5 +105,110 @@ describe('iPhone launch images', () => {
       expect(png.readUInt32BE(20)).toBe(Number(h));
       expect(png.length).toBeLessThan(90 * 1024);
     }
+  });
+});
+
+describe('launch splash timing (releaseBootSplash)', () => {
+  /** A fake clock + timers; `busy` is the data state; `hiddenAt` records when the splash was released. */
+  function harness(start = 300, busy = false) {
+    let t = start;
+    const timers: Array<{ at: number; fn: () => void }> = [];
+    const state = { busy, hiddenAt: null as number | null, hides: 0, restore: () => {} };
+    const update = releaseBootSplash({
+      now: () => t,
+      setTimer: (fn, ms) => void timers.push({ at: t + ms, fn }),
+      isBusy: () => state.busy,
+      onRestore: (fn) => {
+        state.restore = fn;
+      },
+      hide: () => {
+        state.hides++;
+        state.hiddenAt ??= t;
+      },
+    });
+    /** Advance to `to`, firing due timers in order. */
+    const advance = (to: number) => {
+      for (;;) {
+        timers.sort((a, b) => a.at - b.at);
+        const next = timers[0];
+        if (!next || next.at > to) break;
+        timers.shift();
+        t = Math.max(t, next.at);
+        next.fn();
+      }
+      t = to;
+    };
+    const setBusy = (b: boolean) => {
+      state.busy = b;
+      update();
+    };
+    return { state, advance, setBusy };
+  }
+
+  it('is up for the minimum time even when the app and its data are ready at once', () => {
+    const h = harness(300, false);
+    h.advance(SPLASH_MIN_MS - 1);
+    expect(h.state.hiddenAt).toBeNull();
+    h.advance(SPLASH_MAX_MS + 1000);
+    expect(h.state.hiddenAt).toBe(SPLASH_MIN_MS);
+    expect(h.state.hides).toBe(1); // the cap timer firing later changes nothing
+  });
+
+  it('counts time spent loading: a hydration past the minimum hides after the idle window only', () => {
+    const h = harness(2500, false);
+    h.advance(2500 + SPLASH_IDLE_MS + 10);
+    expect(h.state.hiddenAt).toBe(2500 + SPLASH_IDLE_MS);
+  });
+
+  it('waits for the first screen’s queries to settle (success or error), then a short idle window', () => {
+    const h = harness(300, true);
+    h.advance(1000);
+    h.setBusy(false); // e.g. `me` answered…
+    h.advance(1050);
+    h.setBusy(true); // …and the screen's own queries start right after
+    h.advance(2600);
+    expect(h.state.hiddenAt).toBeNull(); // past the minimum, still loading
+    h.setBusy(false);
+    h.advance(2600 + SPLASH_IDLE_MS - 1);
+    expect(h.state.hiddenAt).toBeNull();
+    h.advance(3000);
+    expect(h.state.hiddenAt).toBe(2600 + SPLASH_IDLE_MS);
+  });
+
+  it('a fetch that starts inside the idle window holds it again', () => {
+    const h = harness(1700, false);
+    h.advance(1820);
+    h.setBusy(true); // a lazily loaded part of the screen asks for its data
+    h.advance(2400);
+    expect(h.state.hiddenAt).toBeNull();
+    h.setBusy(false);
+    h.advance(3000);
+    expect(h.state.hiddenAt).toBe(2400 + SPLASH_IDLE_MS);
+  });
+
+  it('never holds past the maximum while the API is slow', () => {
+    const h = harness(300, true);
+    h.advance(SPLASH_MAX_MS - 1);
+    expect(h.state.hiddenAt).toBeNull();
+    h.advance(SPLASH_MAX_MS + 1);
+    expect(h.state.hiddenAt).toBe(SPLASH_MAX_MS);
+    expect(SPLASH_MAX_MS).toBeLessThan(8000); // below the CSS safety hide
+  });
+
+  it('a hydration already past the maximum hides at once', () => {
+    const h = harness(SPLASH_MAX_MS + 200, true);
+    expect(h.state.hiddenAt).toBe(SPLASH_MAX_MS + 200);
+  });
+
+  it('a back/forward-cache restore hides at once, without the minimum, and only once', () => {
+    const h = harness(300, false);
+    h.advance(600);
+    h.state.restore();
+    expect(h.state.hiddenAt).toBe(600);
+    h.advance(10_000);
+    h.setBusy(true);
+    h.setBusy(false);
+    h.state.restore();
+    expect(h.state.hides).toBe(1);
   });
 });

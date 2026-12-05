@@ -1,9 +1,9 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
-import { useQueryClient } from '@tanstack/react-query';
+import { useIsRestoring, useQueryClient } from '@tanstack/react-query';
 import { I18nProvider, useT } from '@/i18n';
 import { ThemeProvider } from '@/lib/theme';
 import { SessionProvider, useSession } from '@/lib/session';
@@ -24,13 +24,12 @@ import { clearFlash, flash, useFlashMessage } from '@/lib/flash';
 import { Toast } from '@/components/ui';
 import { UpdateToast } from '@/components/UpdateToast';
 import { SyncStatus } from '@/components/SyncStatus';
+import { releaseBootSplash } from './splashTiming';
 
 export function Providers({ children }: { children: ReactNode }) {
   const [queryClient] = useState(makeQueryClient);
 
   useEffect(() => {
-    // Hydrated (this runs after every screen's own effects): the launch splash fades out (app/bootSplash.ts).
-    document.documentElement.dataset.booted = '';
     const offWarmUp = wireWarmUp(); // start waking a sleeping API now (and on every resume)
     wireQueryFocus(); // resume → refetch stale data (also in the native shell)
     wireChunkErrorRecovery(); // web only, like the two below
@@ -74,11 +73,45 @@ export function Providers({ children }: { children: ReactNode }) {
             <OutageWrites />
             <UpdateToast />
             <SyncStatus />
+            <BootSplashRelease />
           </SessionProvider>
         </ThemeProvider>
       </I18nProvider>
     </PersistQueryClientProvider>
   );
+}
+
+/**
+ * The launch splash (app/bootSplash.ts; timing: app/splashTiming.ts) goes once the app is hydrated, the first
+ * screen's data has settled and it has been up SPLASH_MIN_MS — or at SPLASH_MAX_MS. Mounted after the screen so
+ * its effects run last; it never delays rendering or fetching, it only decides when `data-booted` is set. Once set (any later remount, a back/forward
+ * cache restore of a booted page), nothing happens again; a restore during the splash hides it at once.
+ */
+function BootSplashRelease() {
+  const qc = useQueryClient();
+  const restoring = useIsRestoring();
+  const busy = useRef(restoring);
+  busy.current = restoring;
+  const update = useRef<() => void>(undefined);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (update.current || root.hasAttribute('data-booted')) return;
+    const u = releaseBootSplash({
+      now: () => performance.now(),
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      isBusy: () => busy.current || qc.isFetching() > 0,
+      onRestore: (fn) => addEventListener('pageshow', (e) => e.persisted && fn()),
+      hide: () => {
+        root.dataset.booted = '';
+      },
+    });
+    update.current = u;
+    qc.getQueryCache().subscribe(u); // the root never unmounts; `u` is a no-op once the splash is gone
+  }, [qc]);
+
+  useEffect(() => update.current?.(), [restoring]);
+  return null;
 }
 
 /**

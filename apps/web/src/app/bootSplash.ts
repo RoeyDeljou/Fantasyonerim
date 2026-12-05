@@ -7,10 +7,14 @@
  * with purple text, dark = the purple canvas with mint text. `data-theme` / `lang` on <html> come from BOOT_SCRIPT
  * (lib/prefs.ts), so it follows the app's own theme and language settings.
  *
- * Hiding it: the app sets `data-booted` on <html> once it is hydrated (app/providers.tsx) — a short fade, then
- * `visibility: hidden` (React owns the node, so it stays in the DOM). The root layout survives client navigations,
- * so it never shows again until the next page load. If the app never boots (a chunk failed to load…), the CSS hides
- * it on its own after SAFETY_MS so the static page underneath is still reachable. Reduced motion: no pulse, no fade.
+ * Hiding it: the app sets `data-booted` on <html> (app/providers.tsx; timing: app/splashTiming.ts) — a short fade,
+ * then `visibility: hidden` (React owns the node, so it stays in the DOM). The app hydrates and loads its data
+ * behind it; the splash stays up at least SPLASH_MIN_MS from navigation start (the owner wants it seen on every
+ * open, with its animation and credit), then until the first screen's queries have settled, but never past
+ * SPLASH_MAX_MS (a slow API never holds it). The root layout survives client navigations, so it never shows again
+ * until the next page load; a back/forward-cache restore hides it at once. If the app never boots (a chunk failed
+ * to load…), the CSS hides it on its own after SAFETY_MS so the static page underneath is still reachable. Reduced
+ * motion: no pulse, no fade (the minimum still applies).
  *
  * The installed iPhone app shows a launch image before the page exists: public/splash/*.png, drawn from this same
  * splash by scripts/gen-splash.mjs (STARTUP_DEVICES below lists the screens; the links are in app/layout.tsx).
@@ -22,7 +26,7 @@ export const BOOT_SPLASH_ID = 'boot-splash';
 /** The owner's credit at the bottom of the splash: a signature (a person's name), identical in every language. */
 export const BOOT_SPLASH_CREDIT = 'App by Roey Deljou';
 
-/** Hide even if the app never says it booted. */
+/** Hide even if the app never says it booted (> SPLASH_MAX_MS, app/splashTiming.ts). */
 const SAFETY_MS = 8000;
 /** The fade-out once the app is up. */
 const FADE_MS = 220;

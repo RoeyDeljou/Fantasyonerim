@@ -1,4 +1,4 @@
-/* global document, window, navigator, caches, Event, PromiseRejectionEvent, getComputedStyle, fetch, btoa */
+/* global document, window, navigator, caches, Event, PromiseRejectionEvent, getComputedStyle, fetch, btoa, PageTransitionEvent, MutationObserver, performance */
 // End-to-end suite for the web app: real apps/api (FPL_MODE=demo) + the static export, driven by Playwright.
 //
 //   npm run e2e -w @fant/web
@@ -6782,6 +6782,7 @@ async function alfieJourneys(browser, userPage) {
       const p = await ctx.newPage();
       watch(p, 'alfie-panel');
       await p.goto(`${WEB}/news/`);
+      await booted(p);
       await launcher(p).waitFor();
       await p.waitForTimeout(500);
       await shot(p, 'launcher-news-he-light');
@@ -7969,6 +7970,14 @@ async function splashState(p) {
   });
 }
 
+/**
+ * The launch splash is up (and takes every tap) until the app has loaded its first screen: ≥ 1.8 s and ≤ 4.5 s
+ * after navigation start (app/bootSplash.ts). Journeys that tap right after a page load wait for it here.
+ */
+async function booted(p, timeout = 10_000) {
+  await p.waitForFunction(() => document.documentElement.hasAttribute('data-booted'), null, { timeout });
+}
+
 /** `#c7efd5` → `rgb(199, 239, 213)` (computed colours). */
 function rgbOf(hex) {
   const n = parseInt(hex.replace('#', ''), 16);
@@ -8064,6 +8073,110 @@ async function splashJourneys(browser, userPage) {
       },
     );
   }
+
+  /** A page with the token whose `__bootedAt` is the `performance.now()` when `data-booted` was set. */
+  const timedPage = async (opts = {}, tag = 'splash-timing') => {
+    const ctx = await newContext(browser, opts);
+    await ctx.addInitScript((tok) => {
+      globalThis.localStorage.setItem('fant.token', tok);
+      new MutationObserver((_, obs) => {
+        if (!document.documentElement.hasAttribute('data-booted')) return;
+        globalThis.__bootedAt = performance.now();
+        obs.disconnect();
+      }).observe(document, { attributes: true, subtree: true, attributeFilter: ['data-booted'] }); // before <html> exists
+    }, token);
+    const p = await ctx.newPage();
+    watch(p, tag);
+    return { ctx, p };
+  };
+  const bootedAt = async (p, timeout = 10_000) => {
+    await booted(p, timeout);
+    return p.evaluate(() => globalThis.__bootedAt);
+  };
+  const splashVisible = (p) =>
+    p.evaluate(() => getComputedStyle(document.getElementById('boot-splash')).visibility === 'visible');
+
+  await step('launch splash: stays up for the minimum time on a fast load, then goes promptly', async () => {
+    const { ctx, p } = await timedPage();
+    await p.goto(`${WEB}/news/`);
+    // The app renders and loads its data behind the splash.
+    await p.locator('[data-testid=news-card]').first().waitFor({ state: 'attached' });
+    const visibleAt = await p.evaluate(() => performance.now());
+    if (visibleAt < 1_650) assert(await splashVisible(p), `splash still up at ${Math.round(visibleAt)} ms`);
+    const at = await bootedAt(p);
+    log(`  splash released at ${Math.round(at)} ms`);
+    assert(at >= 1_700, `splash released at ${Math.round(at)} ms (minimum 1800)`);
+    assert(at < 2_600, `ready app: splash released promptly after the minimum, got ${Math.round(at)} ms`);
+    await p.waitForFunction(
+      () => getComputedStyle(document.getElementById('boot-splash')).visibility === 'hidden',
+      null,
+      { timeout: 1_000 },
+    );
+    await ctx.close();
+  });
+
+  await step('launch splash: waits for the first screen\u2019s data (API answering in ~1.2 s)', async () => {
+    const { ctx, p } = await timedPage();
+    await slowApi(p, 1_200); // every call: `me`, then the screen's own queries
+    await p.goto(`${WEB}/news/`, { waitUntil: 'domcontentloaded' });
+    const at = await bootedAt(p);
+    log(`  splash released at ${Math.round(at)} ms`);
+    assert(
+      at >= 2_000 && at < 4_400,
+      `splash released at ${Math.round(at)} ms, after the data (not the cap)`,
+    );
+    assert((await p.locator('[data-testid=news-card]').count()) > 0, 'the feed is on screen when it goes');
+    await ctx.close();
+  });
+
+  await step('launch splash: a slow API never holds it past ~4.5 s', async () => {
+    const { ctx, p } = await timedPage();
+    await slowApi(p, 15_000);
+    await p.goto(`${WEB}/news/`, { waitUntil: 'domcontentloaded' });
+    const at = await bootedAt(p);
+    log(`  splash released at ${Math.round(at)} ms`);
+    assert(at >= 4_450 && at <= 4_700, `splash released at ${Math.round(at)} ms (cap 4500)`);
+    await p.waitForFunction(
+      () => getComputedStyle(document.getElementById('boot-splash')).visibility === 'hidden',
+      null,
+      { timeout: 500 },
+    );
+    await ctx.close();
+  });
+
+  await step('launch splash: reduced motion still shows it for the minimum, without a fade', async () => {
+    const { ctx, p } = await timedPage({ reducedMotion: 'reduce' });
+    await p.goto(`${WEB}/news/`);
+    const at = await bootedAt(p);
+    log(`  splash released at ${Math.round(at)} ms`);
+    assert(at >= 1_700, `splash released at ${Math.round(at)} ms (minimum 1800)`);
+    const st = await p.evaluate(() => {
+      const cs = getComputedStyle(document.getElementById('boot-splash'));
+      return { visibility: cs.visibility, transition: cs.transitionDuration };
+    });
+    assert(
+      st.visibility === 'hidden' && parseFloat(st.transition) < 0.01,
+      `hidden at once, no fade: ${JSON.stringify(st)}`,
+    );
+    await ctx.close();
+  });
+
+  await step('launch splash: a back/forward-cache restore never shows it (no minimum)', async () => {
+    // Playwright's Chromium runs with the back/forward cache off, so the restore's `pageshow` is dispatched
+    // directly while the splash is still up.
+    const { ctx, p } = await timedPage();
+    await p.goto(`${WEB}/news/`);
+    await p.locator('[data-testid=news-card]').first().waitFor({ state: 'attached' });
+    const now = await p.evaluate(() => performance.now());
+    assert(now < 1_700, `still inside the minimum (${Math.round(now)} ms)`);
+    await p.evaluate(() =>
+      globalThis.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
+    );
+    const at = await bootedAt(p, 200);
+    assert(at < 1_750, `hidden on the restore at ${Math.round(at)} ms`);
+    // A normal (non-persisted) pageshow, i.e. the first load, never shortcuts the minimum: covered above.
+    await ctx.close();
+  });
 
   await step('launch splash: never shown again on in-app navigation', async () => {
     const ctx = await newContext(browser);
