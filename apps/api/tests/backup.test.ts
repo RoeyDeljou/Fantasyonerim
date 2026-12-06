@@ -298,12 +298,14 @@ describe('db_backup schedule (DB-free plan)', () => {
       state?: Record<string, unknown>;
       mode?: 'auto' | 'daily' | 'weekly' | null;
       down?: boolean;
+      generation?: { epoch: string; gen: number };
     } = {},
   ) => {
     const ctx = {
       app: {
         config: { backups: options.mode === null ? null : { mode: options.mode ?? 'daily' } },
         dbCircuit: { isDown: options.down ?? false },
+        db: { writeGeneration: options.generation ?? { epoch: 'e1', gen: 7 } },
       } as unknown as AppContext,
       now: new Date(iso),
       state: { backup: options.state ?? {} },
@@ -325,6 +327,21 @@ describe('db_backup schedule (DB-free plan)', () => {
     expect((await planAt('2026-12-02T02:30:00Z', { dbAwake: true }))?.run).toBe(true);
     expect((await planAt('2026-12-02T09:59:00Z'))?.run).toBe(false); // 11:59, asleep
     expect((await planAt('2026-12-02T10:00:00Z'))?.run).toBe(true); // 12:00
+  });
+
+  it('nothing written since the last check (same write generation): no check, at most for 7 days', async () => {
+    const state = { checkedDay: '2026-12-01', generation: { epoch: 'e1', gen: 7 } };
+    // Same generation the next day at 12:00 (would otherwise wake the database itself): skipped, DB-free.
+    const same = await planAt('2026-12-02T10:00:00Z', { state });
+    expect(same).toMatchObject({ run: false, summary: expect.stringContaining('nothing written') });
+    // A write since (generation moved), or another process's counter (epoch), or 7 days later: checked as before.
+    expect((await planAt('2026-12-02T10:00:00Z', { state, generation: { epoch: 'e1', gen: 8 } }))?.run).toBe(
+      true,
+    );
+    expect((await planAt('2026-12-02T10:00:00Z', { state, generation: { epoch: 'e2', gen: 7 } }))?.run).toBe(
+      true,
+    );
+    expect((await planAt('2026-12-08T10:00:00Z', { state }))?.run).toBe(true);
   });
 
   it('once per day (weekly: every 7 days); off without config, during an outage and for 2 h after a failure', async () => {
@@ -435,6 +452,10 @@ describe('backup → restore round trip', () => {
     expect(await app.jobs.run('db_backup', { force: true })).toBe('ok');
     const { bytes } = await storedBackup();
     const source = await snapshot(prisma);
+    // The usage meter's row (perf/usagePersistence.ts) is written by the rider right after the run.
+    if (source['JobLease'] !== undefined) {
+      source['JobLease'] = source['JobLease'].filter((r) => (r as { name?: unknown }).name !== 'db_usage');
+    }
 
     const parsed = parseBackup(bytes, devSecretsKey());
     expect(parsed.manifest.migration).toMatch(/^\d{14}_/);

@@ -8,23 +8,22 @@ import { generateSessionToken, hashToken } from './tokens.js';
 /** Sliding expiry: every authenticated request pushes expiry to now + 1 year. */
 export const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 /**
- * The sliding-expiry DB write (lastUsedAt / expiresAt) only happens when the session row is read from the database
- * and its last touch is at least this old. Reads are served from the session cache, so for a fan who only polls the
- * row is read (and touched) when the cached copy ages out: about every SESSION_CACHE_TTL_MS (6 h), or
- * SESSION_BOOT_CACHE_TTL_MS for copies cached in the first 10 min of uptime. Writes and admin routes always read the
- * row, so for them this interval is the real bound. Either way the 1-year expiry keeps sliding.
+ * The sliding-expiry touch (lastUsedAt / expiresAt) happens at most this often per session. A session read from the
+ * database is touched in the same burst; a session served from the cache is extended in memory and its touch goes
+ * to the write-behind queue as a LAZY op (perf/writeBehind.ts): it never wakes Neon on its own, it rides the next
+ * burst or the graceful shutdown. A session is only ever extended, so deferring is safe.
  */
 export const SESSION_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
 /**
- * A resolved session is reused from memory for this long by GET/HEAD requests (every poll carries the bearer
- * token, and the rate limiter keys on it). Logout, ban, account deletion, profile/role changes made by this process
- * evict it at once (`auth.forgetUser`); writes and admin routes always re-read the user from the database. So the
- * TTL only bounds drift from another process (DriftTtl): 6 h — a phone polling all evening, or reopening the app,
- * costs no database read and doesn't wake Neon — except for sessions cached right after boot, while a deploy's old
- * instance may still take a logout: SESSION_BOOT_CACHE_TTL_MS (the drift this cache always accepted).
+ * Known sessions are kept in memory for as long as they are valid (bounded LRU): signed-in browsing never needs the
+ * database (docs/PERFORMANCE.md "Keeping Neon asleep"). Everything this process changes about a user or a session
+ * evicts at once (`auth.forgetUser`: sign-out, ban/unban, profile / email / role / avatar changes, admin edits,
+ * password change, account deletion). Drift from another process (a deploy's old instance, a boot snapshot) is
+ * reconciled by `revalidate`, which only runs while the database is awake anyway (DbReconciler, perf/reconcile.ts):
+ * entries verified more than SESSION_REVERIFY_MS ago, or before the boot overlap ended, are re-read in one query.
+ * Writes and admin routes always re-read the user + session (except write-behind routes, `cachedAuth`).
  */
-export const SESSION_CACHE_TTL_MS = DRIFT_TTL_MS;
-export const SESSION_BOOT_CACHE_TTL_MS = 30 * 60 * 1000;
+export const SESSION_REVERIFY_MS = DRIFT_TTL_MS;
 export const SESSION_CACHE_MAX = 5000;
 /**
  * First-time read lookups are coalesced: every token asked for within this window (or until the batch is full)
@@ -33,10 +32,30 @@ export const SESSION_CACHE_MAX = 5000;
  */
 export const SESSION_BATCH_WINDOW_MS = 10;
 export const SESSION_BATCH_MAX = 50;
+/** Sessions re-verified per query by `revalidate`. */
+export const SESSION_REVERIFY_BATCH = 500;
+
+declare module 'fastify' {
+  interface FastifyContextConfig {
+    /**
+     * Write-behind routes (likes, votes, notification prefs): the session may come from the cache like a read; the
+     * write itself is validated against cached data and queued (perf/writeBehind.ts).
+     */
+    cachedAuth?: boolean;
+  }
+}
 
 export interface AuthContext {
   user: User;
   session: Session;
+}
+
+/** One cached session, as kept in memory and in the boot snapshot (token HASH only, never the token). */
+export interface CachedSession {
+  tokenHash: string;
+  /** When the row was last read from (or confirmed by) the database. */
+  verifiedAt: number;
+  value: AuthContext;
 }
 
 export interface Auth {
@@ -52,6 +71,18 @@ export interface Auth {
    * the global rate limiter keys on it, so public routes don't pay for a session lookup.
    */
   cachedUserId(request: FastifyRequest): string | null;
+  /** The cached sessions (boot snapshot). */
+  exportSessions(): CachedSession[];
+  /** Restores cached sessions from the boot snapshot (expired ones are skipped). */
+  importSessions(entries: readonly CachedSession[]): number;
+  /**
+   * Re-reads (one query per SESSION_REVERIFY_BATCH) every cached session verified before `before`: updated, or
+   * evicted when gone / expired. Only called while the database is awake anyway.
+   */
+  revalidate(before: number): Promise<number>;
+  /** Cached sessions verified before `before` (revalidate would read them). */
+  staleCount(before: number): number;
+  readonly size: number;
 }
 
 function bearerToken(request: FastifyRequest): string | null {
@@ -63,30 +94,70 @@ function bearerToken(request: FastifyRequest): string | null {
 
 export function createAuth(ctx: AppContext): Auth {
   const cache = new WeakMap<FastifyRequest, Promise<AuthContext | null>>();
-  // tokenHash → resolved session (bounded LRU by insertion order).
-  const sessions = new Map<string, { at: number; value: AuthContext }>();
+  // tokenHash → resolved session (bounded LRU by insertion order; a hit moves it to the end).
+  const sessions = new Map<string, CachedSession>();
   // One database lookup per token at a time (a poll round fires 2–3 requests at once).
   const loading = new Map<string, Promise<AuthContext | null>>();
   // Bumped by forgetUser: a lookup that started before an eviction must not put the old session back.
   let generation = 0;
+
+  function remember(entry: CachedSession): void {
+    sessions.delete(entry.tokenHash);
+    sessions.set(entry.tokenHash, entry);
+    while (sessions.size > SESSION_CACHE_MAX) {
+      const oldest = sessions.keys().next();
+      if (oldest.done) break;
+      sessions.delete(oldest.value);
+    }
+  }
+
+  /** A cached hit: still valid? Extends the sliding expiry in memory and queues the (lazy) touch. */
+  function useCached(entry: CachedSession, nowMs: number): AuthContext | null {
+    const { session } = entry.value;
+    if (session.expiresAt.getTime() <= nowMs) {
+      sessions.delete(entry.tokenHash);
+      return null;
+    }
+    sessions.delete(entry.tokenHash);
+    sessions.set(entry.tokenHash, entry);
+    if (nowMs - session.lastUsedAt.getTime() >= SESSION_TOUCH_INTERVAL_MS) {
+      const lastUsedAt = new Date(nowMs);
+      const expiresAt = new Date(nowMs + SESSION_TTL_MS);
+      entry.value = { ...entry.value, session: { ...session, lastUsedAt, expiresAt } };
+      const id = session.id;
+      ctx.writeBehind.enqueue({
+        key: `session-touch:${id}`,
+        priority: 'lazy',
+        // Only ever extends (a newer touch, e.g. by a write in another process, is kept).
+        apply: async (db) => {
+          await db.session.updateMany({
+            where: { id, expiresAt: { lt: expiresAt } },
+            data: { lastUsedAt, expiresAt },
+          });
+        },
+      });
+    }
+    return entry.value;
+  }
 
   async function lookup(request: FastifyRequest, fresh = false): Promise<AuthContext | null> {
     const token = bearerToken(request);
     if (!token) return null;
     const tokenHash = hashToken(token);
     const nowMs = ctx.clock.now().getTime();
-    // Reads (the polled traffic) may use the cached session; writes always re-read the user and session, so a
-    // ban, logout or role change applies to them immediately even if it was made outside this process.
-    const cacheable = !fresh && (request.method === 'GET' || request.method === 'HEAD');
+    // Reads (the polled traffic) and write-behind routes may use the cached session; other writes always re-read the
+    // user and session, so a ban, logout or role change applies to them immediately even if it was made outside
+    // this process.
+    const cacheable =
+      !fresh &&
+      (request.method === 'GET' ||
+        request.method === 'HEAD' ||
+        request.routeOptions.config.cachedAuth === true);
     const hit = cacheable ? sessions.get(tokenHash) : undefined;
-    if (
-      hit !== undefined &&
-      ctx.hot.drift.fresh(hit.at, SESSION_CACHE_TTL_MS, SESSION_BOOT_CACHE_TTL_MS) &&
-      hit.value.session.expiresAt.getTime() > nowMs
-    ) {
-      return hit.value;
+    if (hit !== undefined) {
+      const value = useCached(hit, nowMs);
+      if (value !== null) return value;
     }
-    sessions.delete(tokenHash);
     const startedAt = generation;
     let pending = cacheable ? loading.get(tokenHash) : undefined;
     if (pending === undefined) {
@@ -103,13 +174,10 @@ export function createAuth(ctx: AppContext): Auth {
       }
     }
     const found = await pending;
-    if (found !== null && cacheable && generation === startedAt) {
-      sessions.set(tokenHash, { at: nowMs, value: found });
-      while (sessions.size > SESSION_CACHE_MAX) {
-        const oldest = sessions.keys().next();
-        if (oldest.done) break;
-        sessions.delete(oldest.value);
-      }
+    if (found === null) {
+      sessions.delete(tokenHash);
+    } else if (cacheable && generation === startedAt) {
+      remember({ tokenHash, verifiedAt: nowMs, value: found });
     }
     return found;
   }
@@ -177,6 +245,7 @@ export function createAuth(ctx: AppContext): Auth {
     const { user, ...rest } = session;
     let current: Session = rest;
     if (now.getTime() - session.lastUsedAt.getTime() >= SESSION_TOUCH_INTERVAL_MS) {
+      // The database is awake (it just answered): touch in the same burst.
       current = await ctx.prisma.session.update({
         where: { id: session.id },
         data: { lastUsedAt: now, expiresAt: new Date(now.getTime() + SESSION_TTL_MS) },
@@ -215,10 +284,8 @@ export function createAuth(ctx: AppContext): Auth {
       const token = bearerToken(request);
       if (!token) return null;
       const hit = sessions.get(hashToken(token));
-      const nowMs = ctx.clock.now().getTime();
-      if (hit === undefined || !ctx.hot.drift.fresh(hit.at, SESSION_CACHE_TTL_MS, SESSION_BOOT_CACHE_TTL_MS))
-        return null;
-      if (hit.value.session.expiresAt.getTime() <= nowMs) return null;
+      if (hit === undefined) return null;
+      if (hit.value.session.expiresAt.getTime() <= ctx.clock.now().getTime()) return null;
       return hit.value.user.id;
     },
     forgetUser(userId) {
@@ -241,6 +308,62 @@ export function createAuth(ctx: AppContext): Auth {
         },
       });
       return token;
+    },
+    exportSessions() {
+      return [...sessions.values()].map((e) => ({ ...e }));
+    },
+    importSessions(entries) {
+      const nowMs = ctx.clock.now().getTime();
+      let n = 0;
+      for (const entry of entries) {
+        if (entry.value.session.expiresAt.getTime() <= nowMs) continue;
+        if (sessions.has(entry.tokenHash)) continue; // a fresher copy read since boot wins
+        remember({ ...entry });
+        n += 1;
+      }
+      return n;
+    },
+    staleCount(before) {
+      let n = 0;
+      for (const e of sessions.values()) if (e.verifiedAt < before) n += 1;
+      return n;
+    },
+    async revalidate(before) {
+      const stale = [...sessions.values()].filter((e) => e.verifiedAt < before);
+      let checked = 0;
+      for (let i = 0; i < stale.length; i += SESSION_REVERIFY_BATCH) {
+        const chunk = stale.slice(i, i + SESSION_REVERIFY_BATCH);
+        const startedAt = generation;
+        const nowMs = ctx.clock.now().getTime();
+        const rows = await ctx.prisma.session.findMany({
+          where: { tokenHash: { in: chunk.map((e) => e.tokenHash) } },
+          include: { user: true },
+        });
+        if (generation !== startedAt) continue; // evicted meanwhile: never put an old copy back
+        const byHash = new Map(rows.map((r) => [r.tokenHash, r]));
+        for (const entry of chunk) {
+          if (sessions.get(entry.tokenHash) !== entry) continue; // replaced meanwhile
+          const row = byHash.get(entry.tokenHash);
+          if (row === undefined || row.expiresAt.getTime() <= nowMs) {
+            sessions.delete(entry.tokenHash);
+            continue;
+          }
+          const { user, ...session } = row;
+          // Keep the newer in-memory sliding expiry (its touch may still be queued).
+          const mem = entry.value.session;
+          const merged: Session =
+            mem.expiresAt.getTime() > session.expiresAt.getTime()
+              ? { ...session, lastUsedAt: mem.lastUsedAt, expiresAt: mem.expiresAt }
+              : session;
+          entry.value = { user, session: merged };
+          entry.verifiedAt = nowMs;
+        }
+        checked += chunk.length;
+      }
+      return checked;
+    },
+    get size() {
+      return sessions.size;
     },
   };
   return auth;

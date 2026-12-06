@@ -28,7 +28,14 @@ import { LocalDiskMediaStore, type MediaStore } from './media/store.js';
 import type { PushProvider } from './push/provider.js';
 import { PushAudience } from './push/audience.js';
 import { PushBatchRecorder } from './push/stats.js';
-import { DbActivity, trackPrisma } from './perf/dbActivity.js';
+import { DbActivity, trackPrisma, withDbCause } from './perf/dbActivity.js';
+import { BurstRiders } from './perf/riders.js';
+import { AppSnapshots, BootReconciler } from './perf/snapshot.js';
+import { UsagePersistence } from './perf/usagePersistence.js';
+import { FeedVersions } from './perf/versions.js';
+import { WriteBehind } from './perf/writeBehind.js';
+import { DRIFT_TTL_MS } from './perf/drift.js';
+import { versionRoutes } from './routes/versions.js';
 import { DB_RETRY_AFTER_SECONDS, DbCircuit, DbUnavailableError, isDbUnavailableError } from './db/outage.js';
 import { SettingsFallback } from './settingsFallback.js';
 import { HotData } from './perf/hotData.js';
@@ -63,6 +70,14 @@ declare module 'fastify' {
     db: DbActivity;
     /** DB outage circuit (in memory, never queries): /health reports `status().db`. */
     dbStatus: DbCircuit;
+    /** Write-behind queue (likes, votes, prefs, session touches). */
+    writeBehind: WriteBehind;
+    /** The encrypted boot snapshot (restored by buildApp when enabled; written on close and every 15 min). */
+    snapshots: AppSnapshots;
+    /** Feed versions behind the strong ETags and GET /v1/versions. */
+    versions: FeedVersions;
+    /** The post-boot reconcile (rider). */
+    reconciler: BootReconciler;
   }
 }
 
@@ -134,6 +149,15 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   // DB outage mode (db/outage.ts): a connection failure opens the circuit, Prisma calls then fail fast.
   const dbCircuit = new DbCircuit(() => clock.now().getTime());
   const prisma = trackPrisma(deps.prisma, db, dbCircuit);
+  const versions = new FeedVersions();
+  const writeBehind = new WriteBehind({
+    prisma,
+    now: () => clock.now().getTime(),
+    isAwake: () => db.isAwake(),
+    isDbDown: () => dbCircuit.isRefusing,
+    flushEveryMs: deps.config.writeBehindFlushMs ?? null,
+  });
+  const riders = new BurstRiders();
   const settingsFallback = new SettingsFallback({
     json: deps.config.settingsFallback ?? null,
     snapshotFile: deps.config.settingsSnapshotFile ?? null,
@@ -159,12 +183,17 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       clock,
       fallback: settingsFallback,
       isDbDown: () => dbCircuit.isDown,
+      versions,
     }),
     db,
     dbCircuit,
     settingsFallback,
     forgetUser: () => undefined,
+    writeBehind,
+    versions,
+    riders,
   };
+  ctx.hot.community.setFlush((prefix) => writeBehind.flushFor(prefix));
   const limits: RateLimitConfig = { ...DEFAULT_RATE_LIMIT, ...deps.config.rateLimit };
 
   const app = Fastify({
@@ -172,6 +201,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     logger: withSafeLogging(deps.logger),
     trustProxy: deps.config.trustProxy ?? false,
     bodyLimit: 256 * 1024,
+  });
+
+  // Wake attribution (perf/dbActivity.ts): every query a request causes is tagged with its route.
+  app.addHook('onRequest', (request, _reply, done) => {
+    withDbCause(`${request.method} ${routePath(request)}`, done);
   });
 
   // Accept an empty JSON body (e.g. POST /v1/auth/logout from a fetch wrapper that always sets the header).
@@ -236,14 +270,33 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(cors, {
     origin: origins.includes('*') ? true : origins,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Authorization', 'Content-Type'],
-    // The web app reads Retry-After on 503 `upstream_unavailable` (DB outage) to avoid retrying too soon.
-    exposedHeaders: ['Retry-After'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'If-None-Match'],
+    // The web app reads Retry-After on 503 `upstream_unavailable` (DB outage) to avoid retrying too soon, and the
+    // ETag of feed responses (sent back as If-None-Match for a bodiless 304 from memory).
+    exposedHeaders: ['Retry-After', 'ETag'],
     maxAge: 86_400,
   });
 
   const jobsRef: { current: JobRunner | null } = { current: null };
   ctx.hot.setLogger(app.log);
+  writeBehind.setLogger(app.log);
+  riders.setLogger(app.log);
+  app.decorate('writeBehind', writeBehind);
+  app.decorate('versions', versions);
+
+  // Queued fan writes are saved before anything that writes for real (the database wakes for it anyway) or reads
+  // admin views of the same data (tallies, users): one burst, and the database's truth includes them.
+  app.addHook('preHandler', async (request) => {
+    if (writeBehind.size === 0) return;
+    const path = routePath(request);
+    const write = request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'OPTIONS';
+    // Not the cron tick (POST /internal/jobs/tick): it only queries when a job has work, and the runner flushes
+    // before every job run anyway.
+    if (path.startsWith('/internal/')) return;
+    if ((write && request.routeOptions.config.cachedAuth !== true) || /^\/v1\/admin\//.test(path)) {
+      await writeBehind.flush();
+    }
+  });
   app.decorate('hot', ctx.hot);
   app.decorate('db', db);
   dbCircuit.setLogger(app.log);
@@ -267,7 +320,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (
       // A 5xx may follow a committed write (e.g. a failed image purge after a delete); 4xx changed nothing.
       (reply.statusCode < 400 || reply.statusCode >= 500) &&
-      changesCommunity(path)
+      changesCommunity(path) &&
+      // Write-behind routes keep the in-memory copies current themselves (no re-read from the database).
+      request.routeOptions.config.cachedAuth !== true
     ) {
       ctx.hot.invalidateCommunity();
     }
@@ -351,6 +406,49 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     preview: strictLimit,
   });
   internalRoutes(app, ctx, jobs);
+  versionRoutes(app, ctx, auth);
+
+  // ---- background riders (end of every scheduler / cron tick), boot snapshot, post-boot reconcile ----
+  const snapshots = new AppSnapshots({
+    ctx,
+    auth,
+    runner: jobs,
+    enabled: deps.config.snapshots?.enabled === true,
+  });
+  snapshots.setLogger(app.log);
+  app.decorate('snapshots', snapshots);
+  const reconciler = new BootReconciler(
+    ctx,
+    jobs,
+    auth,
+    ctx.hot.drift.startedAt,
+    () => snapshots.lastRestore.restored,
+    () => app.log,
+  );
+  app.decorate('reconciler', reconciler);
+  const usage = new UsagePersistence(ctx);
+  riders.add('write-behind', () => writeBehind.tick());
+  riders.add('reconcile', ({ now, awake }) => reconciler.maybeRun(now, awake).then(() => undefined));
+  riders.add('sessions', async ({ now, awake }) => {
+    // Cached sessions are re-checked against the database every ~6 h, only while it is awake anyway.
+    if (!awake || reconciler.pending || dbCircuit.isRefusing) return;
+    if (auth.staleCount(now - DRIFT_TTL_MS) > 0) await auth.revalidate(now - DRIFT_TTL_MS);
+  });
+  riders.add('usage', ({ now, awake }) => usage.maybePersist(now, awake));
+  riders.add('snapshot', ({ now }) => snapshots.maybeWrite(now));
+
+  // Graceful shutdown (Render sends SIGTERM on deploy; boot.ts closes the app): save the queued fan writes, then
+  // write the snapshot so the next boot starts without the database.
+  app.addHook('onClose', async () => {
+    await writeBehind.close();
+    try {
+      await snapshots.write({ clean: true, force: true });
+    } catch (err) {
+      app.log.warn({ err }, 'boot snapshot write on shutdown failed');
+    }
+  });
+
+  if (snapshots.enabled) await withDbCause('boot', () => snapshots.restore());
 
   return app;
 }

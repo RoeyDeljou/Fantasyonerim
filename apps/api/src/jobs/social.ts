@@ -75,23 +75,71 @@ export function xNextFetchAt(state: Record<string, unknown>, pollEveryMinutes: n
   return new Date(last + wait);
 }
 
+/** Memo: the last DB-free fetch (plan) that found nothing to write. */
+const X_MEMO_FETCH = 'lastFetch';
+
+/** The persisted fetch state, with a newer DB-free fetch from memory on top. */
+function xFetchState(
+  state: Readonly<Record<string, unknown>>,
+  memo: Record<string, unknown>,
+): Record<string, unknown> {
+  const m = memo[X_MEMO_FETCH] as { at?: unknown; ok?: unknown } | undefined;
+  if (m === undefined || typeof m.at !== 'string' || typeof m.ok !== 'boolean') return { ...state };
+  const stored = typeof state['lastFetchAt'] === 'string' ? Date.parse(state['lastFetchAt']) : NaN;
+  if (!Number.isNaN(stored) && stored >= Date.parse(m.at)) return { ...state };
+  return { ...state, lastFetchAt: m.at, lastFetchOk: m.ok };
+}
+
+function xSource(
+  app: AppContext,
+  x: LoadedIntegration,
+  bearerToken: string,
+  username: string,
+): ContentSource {
+  const options = xOptions(x.settings);
+  return app.integrations.createXSource(
+    {
+      bearerToken,
+      userId: x.settings['userId'] ?? '',
+      username: x.settings['username'] ?? username,
+      includeLinks: options.includeLinks,
+      includePhotos: options.includePhotos,
+      includeVideos: options.includeVideos,
+    },
+    app.integrationCtx,
+  );
+}
+
 export const xJob: Job = {
   name: 'x',
   // X API is pay-per-use: the job wakes every 30 min but only calls X when the admin's interval
   // (pollEveryMinutes, default twice a day) has passed. One server-side fetch serves every user; since_id means
   // each post is read (and billed) once.
   everyMs: X_WAKE_MS,
-  // DB-free until a fetch is actually due (twice a day by default).
+  // DB-free until a fetch is due (twice a day by default); then the fetch itself happens here and the database is
+  // used only when it found something to write (new posts, a changed admin note) — like the other content jobs.
   async plan(ctx) {
     const x = await ctx.integration('x');
-    if (!x.row.enabled || !x.secrets['bearerToken'] || !x.settings['username']) {
+    const bearerToken = x.secrets['bearerToken'];
+    const username = x.settings['username'];
+    if (!x.row.enabled || !bearerToken || !username) {
       return { run: false, summary: 'x disabled or not configured' };
     }
-    const due = xNextFetchAt(ctx.state, xOptions(x.settings).pollEveryMinutes);
+    const options = xOptions(x.settings);
+    const due = xNextFetchAt(xFetchState(ctx.state, ctx.memo), options.pollEveryMinutes);
     if (due !== null && ctx.now.getTime() < due.getTime() - X_EARLY_SLACK_MS) {
       return { run: false, summary: `waiting: next X fetch at ${due.toISOString()}` };
     }
-    return { run: true, reason: 'X fetch due' };
+    // The account id is resolved (and stored) by the run.
+    if (!x.settings['userId']) return { run: true, reason: 'X fetch due (account lookup)' };
+    const poll = await planContentPoll(ctx, x, xSource(ctx.app, x, bearerToken, username), {
+      rehost: false,
+      stateKey: 'synced',
+    });
+    if (poll.changed) return { run: true, reason: poll.reason, carry: poll.carry };
+    // Nothing to write: the fetch time is kept in memory (and in the boot snapshot) — no database.
+    ctx.memo[X_MEMO_FETCH] = { at: ctx.now.toISOString(), ok: poll.carry.error === null };
+    return { run: false, summary: `X fetched: ${poll.reason}` };
   },
   async run(ctx) {
     const { app } = ctx;
@@ -125,19 +173,10 @@ export const xJob: Job = {
         );
       }
     }
-    const source = app.integrations.createXSource(
-      {
-        bearerToken,
-        userId: x.settings['userId'] ?? '',
-        username: x.settings['username'] ?? username,
-        includeLinks: options.includeLinks,
-        includePhotos: options.includePhotos,
-        includeVideos: options.includeVideos,
-      },
-      app.integrationCtx,
-    );
+    const source = xSource(app, x, bearerToken, username);
     const result = await runContentSource(ctx, x, source, { rehost: false, stateKey: 'synced' });
     const state = { ...result.state, lastFetchAt: ctx.now.toISOString(), lastFetchOk: result.ok };
+    delete ctx.memo[X_MEMO_FETCH];
     const next = xNextFetchAt(state, options.pollEveryMinutes);
     return { summary: `${runSummary(result)}; next X fetch at ${next?.toISOString() ?? 'next tick'}`, state };
   },

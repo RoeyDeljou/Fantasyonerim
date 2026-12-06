@@ -16,6 +16,14 @@ export const GZIP_LEVEL = 6;
 
 export type Encoding = 'br' | 'gzip' | 'identity';
 
+/** Keys remembered as "had a body"; past it the set starts over (then a key's next body may not bump: rare). */
+const SEEN_KEYS_MAX = 20_000;
+
+/** `prefixes`: "news:" matches every key under it; a pattern without a trailing ":" matches that key only. */
+function matchesAny(key: string, prefixes: readonly string[]): boolean {
+  return prefixes.some((p) => (p.endsWith(':') ? key.startsWith(p) : key === p));
+}
+
 /** A serialized, validated response: one JSON body + its ETag, compressed lazily once per encoding. */
 export class HotBody {
   readonly etag: string;
@@ -77,6 +85,15 @@ interface Entry<T> {
   value: T;
   body: HotBody;
   storedAt: number;
+  /** The last loader used for this key (in memory only): `revalidate` reloads with it. */
+  loader?: () => Promise<HotLoad<unknown>>;
+}
+
+/** A stored body as kept in the boot snapshot (perf/snapshot.ts): JSON only, no source / loader. */
+export interface ExportedHotEntry {
+  key: string;
+  json: string;
+  storedAt: number;
 }
 
 export interface HotLoad<T> {
@@ -96,6 +113,8 @@ export interface HotCacheOptions {
   /** LRU bound on bytes held (JSON + compressed copies). */
   maxBytes?: number;
   onError?: (key: string, err: unknown) => void;
+  /** After a key got a body: `changed` = no previous body, or different bytes (versioned ETags bump on it). */
+  onStored?: (key: string, changed: boolean) => void;
 }
 
 /** The value + serialized body for a key, and whether this read was answered from a stored body. */
@@ -123,6 +142,9 @@ export class HotCache {
   private readonly maxEntries: number;
   private readonly maxBytes: number;
   private readonly onError: (key: string, err: unknown) => void;
+  private readonly onStored: (key: string, changed: boolean) => void;
+  /** Keys that had a body at some point (so a re-stored body counts as a change). */
+  private readonly seen = new Set<string>();
   private bytes = 0;
 
   constructor(options: HotCacheOptions) {
@@ -130,11 +152,13 @@ export class HotCache {
     this.maxEntries = options.maxEntries ?? 1000;
     this.maxBytes = options.maxBytes ?? 48 * 1024 * 1024;
     this.onError = options.onError ?? (() => undefined);
+    this.onStored = options.onStored ?? (() => undefined);
   }
 
   async get<T>(key: string, policy: HotPolicy, load: () => Promise<HotLoad<T>>): Promise<HotResult<T>> {
     const stored = this.entries.get(key) as Entry<T> | undefined;
     const age = stored === undefined ? Infinity : this.now() - stored.storedAt;
+    if (stored !== undefined) stored.loader ??= load as () => Promise<HotLoad<unknown>>;
     if (stored !== undefined && age < policy.freshMs) {
       this.touch(key, stored);
       return { value: stored.value, body: stored.body, hit: true };
@@ -206,9 +230,22 @@ export class HotCache {
         let body = HotBody.of(value);
         // Same bytes as before (a live table that didn't move): keep the old body and its compressed copies.
         if (latest !== undefined && latest.body.etag === body.etag) body = latest.body;
-        const entry: Entry<T> = { source: loaded.source, value, body, storedAt: this.now() };
+        const entry: Entry<T> = {
+          source: loaded.source,
+          value,
+          body,
+          storedAt: this.now(),
+          loader: load as () => Promise<HotLoad<unknown>>,
+        };
         // Invalidated while loading: the caller that started it still gets its result, but it isn't stored.
-        if (!flight.superseded) this.store(key, entry);
+        if (!flight.superseded) {
+          this.store(key, entry);
+          // A key's very first body changes nothing a client could hold; a later different body (or a body after
+          // the key was dropped — its content is unknown) does.
+          const changed = latest === undefined ? this.seen.has(key) : latest.body !== body;
+          this.remember(key);
+          this.onStored(key, changed);
+        }
         return entry;
       } finally {
         if (this.inflight.get(key) === flight) this.inflight.delete(key);
@@ -217,6 +254,75 @@ export class HotCache {
     flight.promise = promise as Promise<Entry<unknown>>;
     this.inflight.set(key, flight);
     return promise;
+  }
+
+  /** Bodies under `prefixes` for the boot snapshot. */
+  exportEntries(prefixes: readonly string[]): ExportedHotEntry[] {
+    const out: ExportedHotEntry[] = [];
+    for (const [key, e] of this.entries) {
+      if (!matchesAny(key, prefixes)) continue;
+      out.push({ key, json: e.body.json.toString('utf8'), storedAt: e.storedAt });
+    }
+    return out;
+  }
+
+  /**
+   * Restores snapshot bodies (keys already loaded since boot win). `storedAt` decides their freshness like any
+   * stored body; `value` is the parsed JSON (the serialized response — what routes read back with peek).
+   */
+  importEntries(entries: readonly ExportedHotEntry[], storedAt: (e: ExportedHotEntry) => number): number {
+    let n = 0;
+    for (const e of entries) {
+      if (this.entries.has(e.key)) continue;
+      let value: unknown;
+      try {
+        value = JSON.parse(e.json);
+      } catch {
+        continue;
+      }
+      this.store(e.key, {
+        source: undefined,
+        value,
+        body: new HotBody(Buffer.from(e.json, 'utf8')),
+        storedAt: storedAt(e),
+      });
+      this.remember(e.key);
+      n += 1;
+    }
+    return n;
+  }
+
+  /**
+   * Re-reads every key under `prefixes` now with its last loader (keys without one — restored from a snapshot and
+   * not asked for since — are dropped). Used by the post-boot reconcile while the database is awake anyway.
+   */
+  async revalidate(prefixes: readonly string[]): Promise<{ reloaded: number; dropped: number }> {
+    let reloaded = 0;
+    let dropped = 0;
+    for (const [key, e] of [...this.entries]) {
+      if (!matchesAny(key, prefixes)) continue;
+      const loader = e.loader;
+      if (loader === undefined) {
+        this.drop(key);
+        dropped += 1;
+        continue;
+      }
+      try {
+        await this.refresh(key, loader, e);
+        reloaded += 1;
+      } catch (err) {
+        // e.g. the item was deleted (404): drop it, the next request decides.
+        this.drop(key);
+        dropped += 1;
+        this.onError(key, err);
+      }
+    }
+    return { reloaded, dropped };
+  }
+
+  private remember(key: string): void {
+    if (this.seen.size >= SEEN_KEYS_MAX && !this.seen.has(key)) this.seen.clear();
+    this.seen.add(key);
   }
 
   private touch(key: string, entry: Entry<unknown>): void {

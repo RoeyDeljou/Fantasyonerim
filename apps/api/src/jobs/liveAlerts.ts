@@ -129,17 +129,49 @@ interface Roster {
   sent: Map<string, number>;
 }
 
-/** Job memory (process-local, lost on restart). */
-class LiveMemory {
-  roster: Roster | null = null;
+/**
+ * Job memory (process-local; plain data, so the boot snapshot keeps it across a restart of the same code — see
+ * perf/snapshot.ts).
+ */
+interface LiveMemory {
+  kind: 'live-memory';
+  roster: Roster | null;
   /** The last observation (also persisted on the lease row whenever an alert run happens). */
-  state: LiveState | null = null;
+  state: LiveState | null;
+}
+
+function isRoster(v: unknown): v is Roster {
+  if (typeof v !== 'object' || v === null) return false;
+  const r = v as Partial<Roster>;
+  return (
+    typeof r.gw === 'number' &&
+    typeof r.loadedAt === 'number' &&
+    typeof r.version === 'number' &&
+    Array.isArray(r.people) &&
+    r.sent instanceof Map &&
+    (r.deadline === null || r.deadline instanceof Date)
+  );
 }
 
 function memory(memo: Record<string, unknown>): LiveMemory {
   const existing = memo['live'];
-  if (existing instanceof LiveMemory) return existing;
-  const fresh = new LiveMemory();
+  if (
+    typeof existing === 'object' &&
+    existing !== null &&
+    (existing as { kind?: unknown }).kind === 'live-memory'
+  ) {
+    const e = existing as { roster?: unknown; state?: unknown };
+    // A memo restored from a snapshot is re-checked; anything unexpected starts over (one recipient read).
+    const mem: LiveMemory = {
+      kind: 'live-memory',
+      roster: isRoster(e.roster) ? e.roster : null,
+      state: readLiveState(e.state),
+    };
+    if (mem.roster !== e.roster || (e.state !== null && mem.state === null)) memo['live'] = mem;
+    else return existing as LiveMemory;
+    return mem;
+  }
+  const fresh: LiveMemory = { kind: 'live-memory', roster: null, state: null };
   memo['live'] = fresh;
   return fresh;
 }
@@ -309,6 +341,8 @@ async function loadRoster(
   deadline: Date | null,
   nowMs: number,
 ): Promise<Roster> {
+  // Queued notification-pref toggles are saved first (they decide who is on the list).
+  await app.writeBehind.flushFor('prefs:');
   // Taken before the read: a subscription written while it runs triggers another read.
   const version = app.audience.version;
   const users = await app.prisma.user.findMany({

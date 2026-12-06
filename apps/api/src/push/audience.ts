@@ -13,4 +13,9 @@ export class PushAudience {
   changed(): void {
     this.current += 1;
   }
+
+  /** Boot snapshot: continue the previous process's counter (recipient lists restored with it stay valid). */
+  restore(version: number): void {
+    if (version > this.current) this.current = version;
+  }
 }

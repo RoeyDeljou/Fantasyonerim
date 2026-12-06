@@ -8,3 +8,4 @@ export * from './roundup.js';
 export * from './clientHosts.js';
 export * from './communityCaptain.js';
 export * from './fplLadCaptain.js';
+export * from './perf.js';

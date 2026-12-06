@@ -15,6 +15,7 @@ import { startRuntimeMonitor } from './perf/runtime.js';
 import { WebPushProvider } from './push/provider.js';
 import { devSecretsKey, parseSecretsKey } from './secrets.js';
 import { isDbUnavailableError } from './db/outage.js';
+import { withDbCause } from './perf/dbActivity.js';
 import { settingsSnapshotFileFor } from './settingsFallback.js';
 
 export interface StartServerOptions {
@@ -112,8 +113,13 @@ export async function startServer({
       settingsFallback: env.SETTINGS_FALLBACK_JSON,
       settingsSnapshotFile: settingsSnapshotFileFor(env.DATABASE_URL),
       backups: env.MEDIA_STORE === 's3' && env.DB_BACKUPS !== 'off' ? { mode: env.DB_BACKUPS } : null,
+      snapshots: { enabled: env.MEDIA_STORE === 's3' && env.BOOT_SNAPSHOT === 'on' },
+      writeBehindFlushMs: env.WRITE_BEHIND_FLUSH_MINUTES * 60_000,
+      codeVersion: env.RENDER_GIT_COMMIT ?? null,
     },
   });
+  // buildApp restored the boot snapshot (when enabled): the database warm-up below is skipped where it can be.
+  const restored = app.snapshots.lastRestore.restored;
 
   if (!vapid) app.log.warn('VAPID_* not set — push notifications are disabled');
   if (!env.SECRETS_KEY) app.log.warn('SECRETS_KEY not set — using an insecure development key');
@@ -135,9 +141,20 @@ export async function startServer({
     if (admin === 'created')
       app.log.info({ username: env.ADMIN_BOOTSTRAP_USERNAME }, 'bootstrap admin created');
   };
+  // The seeding inputs (fingerprinted with an HMAC, never stored): unchanged since the snapshot's process seeded →
+  // the rows exist already, skip it (no database at boot).
+  const seedFp = app.snapshots.seedFingerprint({
+    spotify: [env.SPOTIFY_CLIENT_ID ?? null, env.SPOTIFY_CLIENT_SECRET ?? null],
+    admin: [env.ADMIN_BOOTSTRAP_USERNAME ?? null, env.ADMIN_BOOTSTRAP_PASSWORD ?? null],
+  });
   const seedOrDefer = async (): Promise<boolean> => {
+    if (restored && app.snapshots.seededWith(seedFp)) {
+      app.snapshots.markSeeded(seedFp);
+      return true;
+    }
     try {
-      await seed();
+      await withDbCause('boot', seed);
+      app.snapshots.markSeeded(seedFp);
       return true;
     } catch (err) {
       if (!isDbUnavailableError(err)) throw err;
@@ -155,6 +172,7 @@ export async function startServer({
     scheduler.stop();
     app.hot.stop();
     monitor.stop();
+    // Closing the app saves the queued fan writes (write-behind) and then writes the boot snapshot (app.ts onClose).
     await app.close();
     await prisma.$disconnect();
   };
@@ -165,8 +183,10 @@ export async function startServer({
   // Saved captain battles → permanent-captain model (FPL Lad row, one community row). Deliberately after listen():
   // the previous release may still be serving during a deploy and does not know the FPL_LAD enum value.
   const upgradeBattles = async (): Promise<void> => {
+    if (app.snapshots.wasUpgraded('captain-kinds')) return;
     try {
-      const upgraded = await upgradeCaptainKinds(prisma);
+      const upgraded = await withDbCause('boot', () => upgradeCaptainKinds(prisma));
+      app.snapshots.markUpgraded('captain-kinds');
       if (upgraded > 0) {
         app.hot.invalidateConfig();
         app.log.info({ upgraded }, 'captain battle entries upgraded');

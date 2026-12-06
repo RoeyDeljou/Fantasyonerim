@@ -7,6 +7,9 @@ import type { MediaStore } from './media/store.js';
 import type { DbCircuit } from './db/outage.js';
 import type { DbActivity } from './perf/dbActivity.js';
 import type { HotData } from './perf/hotData.js';
+import type { BurstRiders } from './perf/riders.js';
+import type { FeedVersions } from './perf/versions.js';
+import type { WriteBehind } from './perf/writeBehind.js';
 import type { PushAudience } from './push/audience.js';
 import type { PushProvider } from './push/provider.js';
 import type { PushBatchRecorder } from './push/stats.js';
@@ -87,6 +90,15 @@ export interface AppConfig {
   backups?: { mode: 'auto' | 'daily' | 'weekly' } | null;
   /** Where the last-known settings are persisted for DB outage mode (boot: under the OS temp dir); null = off. */
   settingsSnapshotFile?: string | null;
+  /**
+   * The encrypted boot snapshot of the in-memory state in the MediaStore (perf/snapshot.ts): restored at boot,
+   * written on shutdown and every 15 min when dirty. null/unset = off (local dev, tests without object storage).
+   */
+  snapshots?: { enabled: boolean } | null;
+  /** Write-behind deadline while the database sleeps (perf/writeBehind.ts; default 5 min). */
+  writeBehindFlushMs?: number | null;
+  /** The deployed code's id (RENDER_GIT_COMMIT): job memos in a snapshot are only restored by the same code. */
+  codeVersion?: string | null;
 }
 
 /** Everything a route or job needs. Built once in buildApp and passed to each module. */
@@ -120,4 +132,10 @@ export interface AppContext {
   settingsFallback: SettingsFallback;
   /** Evicts a user's cached sessions after a change to the user or their sessions (set by buildApp). */
   forgetUser(userId: string): void;
+  /** Small idempotent fan writes saved in bursts (likes, votes, prefs, session touches): perf/writeBehind.ts. */
+  writeBehind: WriteBehind;
+  /** Version counters behind the strong ETags of memory-served feeds and GET /v1/versions. */
+  versions: FeedVersions;
+  /** End-of-tick background work that rides database bursts (perf/riders.ts). */
+  riders: BurstRiders;
 }

@@ -6,6 +6,7 @@ import {
   commentCopy,
   communityCaptainNoVotesCopy,
   communityCaptainTieCopy,
+  dbUsageCopy,
   deadlineCopy,
   fplLadCaptainFailedCopy,
   fplLadCaptainPickedCopy,
@@ -55,6 +56,7 @@ function everyCopy(locale: Locale): PushText[] {
     communityCaptainNoVotesCopy(locale, 14),
     fplLadCaptainPickedCopy(locale, 14),
     fplLadCaptainFailedCopy(locale, 14),
+    dbUsageCopy(locale, 72.4),
   ];
 }
 

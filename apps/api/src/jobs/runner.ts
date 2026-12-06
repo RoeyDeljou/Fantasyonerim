@@ -1,5 +1,5 @@
 import type { IntegrationId } from '@fant/shared';
-import { Prisma, type AppSettings } from '@prisma/client';
+import { Prisma, type AppSettings, type IntegrationConfig } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import { z } from 'zod';
 import type { AppContext } from '../context.js';
@@ -11,6 +11,8 @@ import {
 } from '../integrations/store.js';
 import { isDbUnavailableError } from '../db/outage.js';
 import { isQuietHour, QUIET_JOBS_EVERY_MS } from '../perf/keepAlive.js';
+import { withDbCause } from '../perf/dbActivity.js';
+import { decode, tryEncode } from '../perf/codec.js';
 import { getSettings } from '../settings.js';
 import {
   HOUR,
@@ -45,8 +47,12 @@ export const EARLY_WHILE_AWAKE_MS = MINUTE;
 export const HEARTBEAT_EVERY_MS = HOUR;
 /** Cached integration rows / settings are re-read after this long, but only while the database is awake... */
 export const CACHE_REFRESH_AWAKE_MS = 10 * MINUTE;
-/** ...or unconditionally after this long (another instance may have changed them). */
-export const CACHE_MAX_AGE_MS = 12 * HOUR;
+/**
+ * ...or unconditionally after this long. Every admin / integrations write in this process drops them at once and the
+ * post-boot reconcile re-reads them after a deploy's overlap, so this is only a safety net (it was 12 h: two wakes
+ * a day on an idle day).
+ */
+export const CACHE_MAX_AGE_MS = 7 * 24 * HOUR;
 /** A scheduler tick failure (e.g. database unreachable) is logged at most this often per distinct message. */
 export const TICK_ERROR_LOG_EVERY_MS = 10 * MINUTE;
 
@@ -60,6 +66,24 @@ interface JobMemory {
   /** The lease row's lastError as of the last run. */
   lastError: string | null;
   memo: Record<string, unknown>;
+}
+
+/** What the boot snapshot keeps of the runner (perf/snapshot.ts encodes Dates). */
+export interface RunnerSnapshot {
+  /** The leases were read (or restored) by the process that wrote the snapshot. */
+  loaded: boolean;
+  jobs: {
+    name: JobName;
+    lastRunAt: number | null;
+    persistedRunAt: number | null;
+    state: Record<string, unknown>;
+    lastError: string | null;
+    /** codec-encoded memo values (perf/codec.ts). */
+    memo: Record<string, unknown>;
+  }[];
+  checks: { id: IntegrationId; ok: boolean; error: string | null; at: number; persistedAt: number }[];
+  integrations: IntegrationConfig[] | null;
+  settings: AppSettings | null;
 }
 
 interface IntegrationCheckMemory extends IntegrationCheck {
@@ -118,7 +142,7 @@ export class JobRunner {
     const now = this.ctx.clock.now();
     const force = options.force ?? false;
     if (!force && !this.isDue(job, this.mem(name), now.getTime())) return 'not_due';
-    const status = await this.execute(job, now, force);
+    const status = await withDbCause(`job:${name}`, () => this.execute(job, now, force));
     await this.afterBurst(now.getTime());
     return status;
   }
@@ -162,7 +186,10 @@ export class JobRunner {
     if (isQuietHour(now, this.ctx.config.keepAlive?.quietHours)) {
       if (now.getTime() - this.lastQuietRunAt < QUIET_JOBS_EVERY_MS) {
         throttled = true;
-        if (![...this.jobs.values()].some((job) => job.ignoresQuietHours === true)) return [];
+        if (![...this.jobs.values()].some((job) => job.ignoresQuietHours === true)) {
+          await this.ctx.riders.run(now.getTime(), () => this.awake(this.ctx.clock.now().getTime()));
+          return [];
+        }
       } else {
         this.lastQuietRunAt = now.getTime();
       }
@@ -174,11 +201,13 @@ export class JobRunner {
       if (throttled && job.ignoresQuietHours !== true) continue;
       if (!this.isDue(job, this.mem(name), now.getTime())) continue;
       if (this.ctx.dbCircuit.isRefusing) break; // the database went away mid-tick: the rest waits
-      const status = await this.execute(job, now, false).catch((err: unknown) => {
-        if (isDbUnavailableError(err)) return 'db_down' as const;
-        this.log.error({ job: name, err }, 'job lease failed');
-        return 'failed' as const;
-      });
+      const status = await withDbCause(`job:${name}`, () => this.execute(job, now, false)).catch(
+        (err: unknown) => {
+          if (isDbUnavailableError(err)) return 'db_down' as const;
+          this.log.error({ job: name, err }, 'job lease failed');
+          return 'failed' as const;
+        },
+      );
       if (status === 'db_down') {
         this.pause();
         break;
@@ -222,6 +251,101 @@ export class JobRunner {
     return check === undefined ? null : { at: new Date(check.at), ok: check.ok };
   }
 
+  // ---------- boot snapshot / reconcile ----------
+
+  /** In-memory job state for the boot snapshot (memos only where they are plain data). */
+  exportState(): RunnerSnapshot {
+    const jobs: RunnerSnapshot['jobs'] = [];
+    for (const [name, m] of this.memory) {
+      const memo: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(m.memo)) {
+        const encoded = tryEncode(v);
+        if (encoded !== undefined) memo[k] = encoded;
+      }
+      jobs.push({
+        name,
+        lastRunAt: m.lastRunAt,
+        persistedRunAt: m.persistedRunAt,
+        state: m.state,
+        lastError: m.lastError,
+        memo,
+      });
+    }
+    return {
+      loaded: this.loading !== null,
+      jobs,
+      checks: [...this.checks].map(([id, c]) => ({
+        id,
+        ok: c.ok,
+        error: c.error,
+        at: c.at,
+        persistedAt: Number.isFinite(c.persistedAt) ? c.persistedAt : -1,
+      })),
+      integrations:
+        this.integrationCache === null ? null : [...this.integrationCache.rows.values()].map((r) => r.row),
+      settings: this.settingsCache?.value ?? null,
+    };
+  }
+
+  /**
+   * Restores a snapshot instead of the boot-time lease read; `withMemos` = same code version (job memos are only
+   * trusted by the code that wrote them). The cached integration rows / settings count as just read.
+   */
+  importState(snapshot: RunnerSnapshot, withMemos: boolean): void {
+    const now = this.ctx.clock.now().getTime();
+    for (const j of snapshot.jobs) {
+      if (!this.jobs.has(j.name)) continue;
+      const m = this.mem(j.name);
+      m.lastRunAt = j.lastRunAt;
+      m.persistedRunAt = j.persistedRunAt;
+      m.state = parseState(j.state);
+      m.lastError = j.lastError;
+      if (withMemos) {
+        const memo: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(j.memo)) memo[k] = decode(v);
+        m.memo = memo;
+      }
+    }
+    if (snapshot.loaded) this.loading = Promise.resolve();
+    for (const c of snapshot.checks) {
+      if (!this.checks.has(c.id))
+        this.checks.set(c.id, { ok: c.ok, error: c.error, at: c.at, persistedAt: c.persistedAt });
+    }
+    if (snapshot.integrations !== null) {
+      const rows = new Map(
+        snapshot.integrations.map((row) => [row.id, describe(row, this.ctx.config.secretsKey)] as const),
+      );
+      this.integrationCache = { at: now, rows };
+    }
+    if (snapshot.settings !== null) this.settingsCache = { at: now, value: snapshot.settings };
+  }
+
+  /**
+   * Post-boot reconcile (database awake): re-read the leases (another instance may have run jobs meanwhile — its
+   * lastRunAt / state win when newer) and re-read the cached integration rows / settings.
+   */
+  async reconcile(): Promise<void> {
+    const rows = await this.ctx.prisma.jobLease.findMany({
+      select: { name: true, lastRunAt: true, state: true, lastError: true },
+    });
+    for (const row of rows) {
+      if (!this.jobs.has(row.name as JobName)) continue;
+      const m = this.mem(row.name as JobName);
+      const at = row.lastRunAt?.getTime() ?? null;
+      if (at !== null && (m.persistedRunAt === null || at > m.persistedRunAt)) {
+        m.state = parseState(row.state);
+        m.lastError = row.lastError;
+        m.persistedRunAt = at;
+        if (m.lastRunAt === null || at > m.lastRunAt) m.lastRunAt = at;
+      }
+    }
+    this.loading = Promise.resolve();
+    // Re-read now, in this burst (dropping them would make the next DB-free check wake the database).
+    const now = this.ctx.clock.now().getTime();
+    await this.loadIntegrations(now);
+    this.settingsCache = { at: now, value: await getSettings(this.ctx.prisma) };
+  }
+
   // ---------- internals ----------
 
   private mem(name: JobName): JobMemory {
@@ -236,7 +360,7 @@ export class JobRunner {
   /** Loads every lease row once per process (and again after a failed load). */
   private async load(): Promise<void> {
     if (this.loading === null) {
-      this.loading = (async () => {
+      this.loading = withDbCause('job:load', async () => {
         const rows = await this.ctx.prisma.jobLease.findMany({
           select: { name: true, lastRunAt: true, state: true, lastError: true },
         });
@@ -250,7 +374,7 @@ export class JobRunner {
           m.state = parseState(row?.state);
           m.lastError = row?.lastError ?? null;
         }
-      })();
+      });
       this.loading.catch(() => {
         this.loading = null;
       });
@@ -344,6 +468,8 @@ export class JobRunner {
     const state = parseState(lease.state);
     const started = Date.now();
     try {
+      // Queued fan writes (votes, likes, prefs) are saved first: the run may read them (e.g. the vote lock).
+      await this.ctx.writeBehind.flush();
       const outcome = await job.run({
         app: this.ctx,
         now,
@@ -448,6 +574,11 @@ export class JobRunner {
    * times (lease rows + integration rows) so a restart and the admin console stay roughly current.
    */
   private async afterBurst(now: number): Promise<void> {
+    await withDbCause('job:heartbeat', () => this.heartbeat(now));
+    await this.ctx.riders.run(now, () => this.awake(this.ctx.clock.now().getTime()));
+  }
+
+  private async heartbeat(now: number): Promise<void> {
     if (!this.awake(now)) return;
     try {
       if (this.integrationsStale && this.integrationCache !== null) await this.loadIntegrations(now);

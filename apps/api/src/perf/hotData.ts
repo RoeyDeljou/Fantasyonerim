@@ -47,9 +47,10 @@ import {
 } from '../settings.js';
 import type { SettingsFallback } from '../settingsFallback.js';
 import { serialize } from '../validate.js';
-import { CommunityCache } from '../community/cache.js';
-import { DRIFT_TTL_MS, DriftTtl } from './drift.js';
-import { HotCache, type HotPolicy, type HotResult } from './hotCache.js';
+import { CommunityCache, type CommunitySnapshot } from '../community/cache.js';
+import { BOOT_OVERLAP_MS, DRIFT_TTL_MS, DriftTtl } from './drift.js';
+import { HotCache, type ExportedHotEntry, type HotPolicy, type HotResult } from './hotCache.js';
+import type { FeedVersions } from './versions.js';
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -67,7 +68,9 @@ export const HOT_POLICY = {
   // DB-derived responses: every write in this process drops them at once (admin onSend hook, news jobs,
   // invalidateCaptainCaches), so the TTL only bounds drift from writes elsewhere. Long TTLs keep app opens off the
   // database (docs/PERFORMANCE.md "Keeping Neon asleep").
-  config: { freshMs: 5 * MINUTE, staleMs: 10 * MINUTE },
+  // Config: dropped by every admin / integrations write in this process (app.ts onSend hook), so it is kept for
+  // DriftTtl's TTL like the news (it was 5 min: every app open after a quiet spell re-read the integration rows).
+  config: { freshMs: DRIFT_TTL_MS, staleMs: 10 * MINUTE },
   // News pages / stories: every news write in this process drops them (news jobs, admin routes), so they are kept
   // for DriftTtl's TTL (`HotData.driftPolicy`: short right after boot, long afterwards) — a News screen left open
   // polls without waking Neon. A page already in memory keeps being served through a database outage.
@@ -78,7 +81,9 @@ export const HOT_POLICY = {
    * League avatars: every avatar change / ban / account deletion drops the key, so this only bounds drift (it was 1 min:
    * anyone on the league table kept Neon awake).
    */
-  avatars: { freshMs: 30 * MINUTE, staleMs: 30 * MINUTE, staleIfErrorMs: 24 * 60 * MINUTE },
+  // (and 30 min after that: every league-table view after a quiet half hour woke Neon). The post-boot reconcile
+  // re-reads it, so a deploy's old instance can't leave a stale copy for long.
+  avatars: { freshMs: DRIFT_TTL_MS, staleMs: 30 * MINUTE, staleIfErrorMs: 24 * 60 * MINUTE },
   /**
    * Config built while the database is down (last-known / env settings): kept briefly, so the real one is back
    * within seconds of the database (and the CDN only caches it for its own 30 s).
@@ -88,6 +93,7 @@ export const HOT_POLICY = {
 
 /** Freshness of the drift-bounded keys (news, stories) when stored right after boot: the TTLs they had before. */
 export const BOOT_FRESH_MS = {
+  config: 5 * MINUTE,
   news: 10 * MINUTE,
   stories: 2 * MINUTE,
 } as const;
@@ -143,6 +149,20 @@ export interface HotDataDeps {
   fallback?: SettingsFallback;
   /** Whether the DB outage circuit is open (db/outage.ts). */
   isDbDown?: () => boolean;
+  /** Versioned ETags: bumped when news / config / community content changes. */
+  versions?: FeedVersions;
+}
+
+/** Hot keys whose bodies come from the database (and only change through writes): kept in the boot snapshot. */
+export const SNAPSHOT_HOT_PREFIXES = ['config', 'news:', LEAGUE_AVATARS_HOT_KEY] as const;
+
+/** What the boot snapshot keeps of HotData (perf/snapshot.ts). */
+export interface HotDataSnapshot {
+  settings: AppSettings | null;
+  /** null = never read by the process that wrote it. */
+  battle: { value: BattleWithEntries | null } | null;
+  hot: ExportedHotEntry[];
+  community: CommunitySnapshot;
 }
 
 interface Captain {
@@ -195,6 +215,8 @@ export class HotData {
   readonly community: CommunityCache;
   private log: FastifyBaseLogger | null = null;
   private settingsMemo: { at: number; value: Promise<AppSettings> } | null = null;
+  /** The last settings row read (boot snapshot). */
+  private settingsMemoValue: AppSettings | null = null;
   private battleMemo: { at: number; value: ReturnType<typeof getLatestBattle> } | null = null;
   /** The last battle read successfully (undefined = never read): served while the database is down. */
   private lastBattle: BattleWithEntries | null | undefined = undefined;
@@ -205,9 +227,14 @@ export class HotData {
 
   constructor(private readonly deps: HotDataDeps) {
     this.drift = new DriftTtl(deps.clock);
-    this.community = new CommunityCache(deps.prisma, this.drift);
+    this.community = new CommunityCache(deps.prisma, this.drift, deps.versions);
     this.cache = new HotCache({
       now: () => deps.clock.now().getTime(),
+      onStored: (key, changed) => {
+        if (!changed) return;
+        if (key.startsWith('news:')) deps.versions?.bump('news');
+        else if (key === 'config' || key === 'config:fallback') deps.versions?.bump('config');
+      },
       onError: (key, err) => {
         // DB outage mode: the circuit logs the outage once; a refresh refused by it is not news.
         if (err instanceof DbUnavailableError) return;
@@ -235,6 +262,7 @@ export class HotData {
     ) {
       const value = readSettings(this.deps.prisma).then((row) => {
         this.deps.fallback?.remember(row);
+        this.settingsMemoValue = row;
         return row;
       });
       this.settingsMemo = { at: now, value };
@@ -304,6 +332,7 @@ export class HotData {
     this.cache.invalidate('config');
     this.cache.invalidate('battle');
     this.cache.invalidate('league:');
+    this.deps.versions?.bump('config');
   }
 
   /** After a profile photo change, a ban / unban or an account deletion (GET /v1/league/avatars). */
@@ -313,6 +342,7 @@ export class HotData {
 
   invalidateNews(): void {
     this.cache.invalidate('news:');
+    this.deps.versions?.bump('news');
   }
 
   /** After a write that can change the community feed or the captain vote (community/cache.ts). */
@@ -344,7 +374,8 @@ export class HotData {
    */
   async config(): Promise<HotResult<PublicConfig>> {
     try {
-      return await this.cache.get('config', HOT_POLICY.config, async () => {
+      const policy = this.driftPolicy('config', HOT_POLICY.config, BOOT_FRESH_MS.config);
+      return await this.cache.get('config', policy, async () => {
         const built = await this.buildConfig();
         // Not stored under the long-lived key: served from `config:fallback` below.
         if (built.degraded) throw new DbUnavailableError();
@@ -373,6 +404,47 @@ export class HotData {
 
   private dbDown(): boolean {
     return this.deps.isDbDown?.() ?? false;
+  }
+
+  // ---------- boot snapshot / reconcile ----------
+
+  exportState(): HotDataSnapshot {
+    return {
+      settings: this.settingsMemoValue,
+      battle: this.lastBattle === undefined ? null : { value: this.lastBattle },
+      hot: this.cache.exportEntries(SNAPSHOT_HOT_PREFIXES),
+      community: this.community.exportState(),
+    };
+  }
+
+  /**
+   * Restores a snapshot. Every copy counts as stored right after the boot overlap (DriftTtl's long TTL); the
+   * post-boot reconcile (`revalidate`) re-reads them while the database is awake anyway.
+   */
+  importState(state: HotDataSnapshot): void {
+    const at = this.drift.startedAt + BOOT_OVERLAP_MS;
+    if (state.settings !== null && this.settingsMemo === null) {
+      this.settingsMemo = { at, value: Promise.resolve(state.settings) };
+      this.settingsMemoValue = state.settings;
+      this.deps.fallback?.remember(state.settings);
+    }
+    if (state.battle !== null && this.battleMemo === null) {
+      this.battleMemo = { at, value: Promise.resolve(state.battle.value) };
+      this.lastBattle = state.battle.value;
+    }
+    this.cache.importEntries(state.hot, () => at);
+    this.community.importState(state.community);
+  }
+
+  /** Post-boot reconcile while the database is awake: settings, battle, DB-derived hot bodies, community copies. */
+  async revalidate(): Promise<void> {
+    this.settingsMemo = null;
+    this.battleMemo = null;
+    await this.settings();
+    await this.latestBattle('null');
+    this.cache.invalidate('battle');
+    await this.cache.revalidate(SNAPSHOT_HOT_PREFIXES);
+    await this.community.revalidate();
   }
 
   // ---------- FPL ----------

@@ -27,6 +27,7 @@ import { purgeDeletedPostImages, softDeleteComment, softDeletePost } from '../co
 import { COMMENT_INCLUDE, POST_INCLUDE, toComment, toPost, toPosts } from '../community/serialize.js';
 import { cleanPlainText } from '../community/text.js';
 import type { AppContext } from '../context.js';
+import type { WriteOp } from '../perf/writeBehind.js';
 import { decodeCursor, encodeCursor } from '../cursor.js';
 import { badRequest, forbidden, notFound } from '../errors.js';
 import { isFplNotFound } from '../fplErrors.js';
@@ -34,6 +35,7 @@ import { PUSH_ICON } from '../news/pushNews.js';
 import { commentCopy } from '../push/copy.js';
 import { notify } from '../push/notify.js';
 import { parseInput, serialize } from '../validate.js';
+import { CACHE_CONTROL, notModified } from '../perf/http.js';
 import { cleanQuery } from './query.js';
 
 const PostParamsSchema = z.object({ id: PostIdSchema });
@@ -119,9 +121,19 @@ export function communityRoutes(
   }
 
   // ---------- posts ----------
-  app.get('/v1/community/posts', async (request) => {
+  app.get('/v1/community/posts', async (request, reply) => {
     const query = parseInput(CommunityPageQuerySchema, cleanQuery(request.query));
     const viewer = await viewerId(request);
+    if (query.cursor === undefined && query.authorId === undefined) {
+      // The feed head: a versioned ETag (shared feed version + this viewer's overlay version), read before the
+      // body. An unchanged head is a 304 from memory.
+      const etag = ctx.versions.etag('community', viewer, String(query.limit));
+      if (notModified(request, reply, etag, CACHE_CONTROL.private, ['authorization'])) return reply;
+      reply
+        .header('etag', etag)
+        .header('cache-control', CACHE_CONTROL.private)
+        .header('vary', 'authorization');
+    }
     const blockedSet = viewer === null ? NONE : await cache.blockedBy(viewer);
     if (query.cursor === undefined && query.authorId === undefined) {
       const fromHead = pageFromHead(await cache.head(query.limit), blockedSet, query.limit);
@@ -153,6 +165,7 @@ export function communityRoutes(
       const c = decodeCursor(query.cursor);
       where.OR = [{ createdAt: { lt: c.at } }, { createdAt: c.at, id: { lt: c.id } }];
     }
+    await ctx.writeBehind.flushFor('like:');
     const rows = await prisma.communityPost.findMany({
       where,
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -170,6 +183,8 @@ export function communityRoutes(
 
   app.get('/v1/community/posts/:id', async (request) => {
     const { id } = parseInput(PostParamsSchema, request.params);
+    // Read from the database: queued likes are saved first.
+    await ctx.writeBehind.flushFor('like:');
     const row = await prisma.communityPost.findFirst({
       where: { id, deletedAt: null },
       include: POST_INCLUDE,
@@ -225,42 +240,29 @@ export function communityRoutes(
   });
 
   // ---------- likes ----------
-  app.put('/v1/community/posts/:id/like', { config: { rateLimit: limits.writes } }, async (request) => {
+  /**
+   * Write-behind (perf/writeBehind.ts): when the viewer's like state and the post (on a loaded feed head) are known
+   * in memory, the like is answered from memory and saved in the next burst; otherwise it is written now.
+   */
+  async function like(request: FastifyRequest, liked: boolean) {
     const { user } = await requireWriter(auth, request);
     const { id } = parseInput(PostParamsSchema, request.params);
+    const fromMemory = cache.applyLike(user.id, id, liked);
+    if (fromMemory !== null) {
+      ctx.writeBehind.enqueue(likeOp(ctx, id, user.id, liked));
+      return serialize(LikeResultSchema, { likeCount: fromMemory, likedByMe: liked });
+    }
+    await ctx.writeBehind.flushFor(`like:${id}:${user.id}`);
     await livePost(id);
-    const likeCount = await prisma.$transaction(async (tx) => {
-      const inserted = await tx.postLike.createMany({
-        data: [{ postId: id, userId: user.id, createdAt: ctx.clock.now() }],
-        skipDuplicates: true,
-      });
-      if (inserted.count > 0) {
-        return (await tx.communityPost.update({ where: { id }, data: { likeCount: { increment: 1 } } }))
-          .likeCount;
-      }
-      return (await tx.communityPost.findUniqueOrThrow({ where: { id } })).likeCount;
-    });
+    const likeCount = await prisma.$transaction((tx) => writeLike(tx, id, user.id, liked, ctx.clock.now()));
     cache.forgetViewer(user.id);
-    return serialize(LikeResultSchema, { likeCount, likedByMe: true });
-  });
+    ctx.hot.invalidateCommunity();
+    return serialize(LikeResultSchema, { likeCount, likedByMe: liked });
+  }
 
-  app.delete('/v1/community/posts/:id/like', { config: { rateLimit: limits.writes } }, async (request) => {
-    const { user } = await requireWriter(auth, request);
-    const { id } = parseInput(PostParamsSchema, request.params);
-    await livePost(id);
-    const likeCount = await prisma.$transaction(async (tx) => {
-      const removed = await tx.postLike.deleteMany({ where: { postId: id, userId: user.id } });
-      if (removed.count > 0) {
-        await tx.communityPost.updateMany({
-          where: { id, likeCount: { gt: 0 } },
-          data: { likeCount: { decrement: 1 } },
-        });
-      }
-      return (await tx.communityPost.findUniqueOrThrow({ where: { id } })).likeCount;
-    });
-    cache.forgetViewer(user.id);
-    return serialize(LikeResultSchema, { likeCount, likedByMe: false });
-  });
+  const likeRoute = { config: { rateLimit: limits.writes, cachedAuth: true } };
+  app.put('/v1/community/posts/:id/like', likeRoute, async (request) => like(request, true));
+  app.delete('/v1/community/posts/:id/like', likeRoute, async (request) => like(request, false));
 
   // ---------- comments ----------
   app.get('/v1/community/posts/:id/comments', async (request) => {
@@ -401,4 +403,55 @@ export function communityRoutes(
       return reply.code(204).send();
     },
   );
+}
+
+/** Sets the like state (idempotent: the count moves only when the row really appears / disappears). */
+async function writeLike(
+  tx: Prisma.TransactionClient,
+  postId: string,
+  userId: string,
+  liked: boolean,
+  now: Date,
+): Promise<number> {
+  if (liked) {
+    const inserted = await tx.postLike.createMany({
+      data: [{ postId, userId, createdAt: now }],
+      skipDuplicates: true,
+    });
+    if (inserted.count > 0) {
+      return (await tx.communityPost.update({ where: { id: postId }, data: { likeCount: { increment: 1 } } }))
+        .likeCount;
+    }
+  } else {
+    const removed = await tx.postLike.deleteMany({ where: { postId, userId } });
+    if (removed.count > 0) {
+      await tx.communityPost.updateMany({
+        where: { id: postId, likeCount: { gt: 0 } },
+        data: { likeCount: { decrement: 1 } },
+      });
+    }
+  }
+  return (await tx.communityPost.findUniqueOrThrow({ where: { id: postId } })).likeCount;
+}
+
+/**
+ * A queued like / unlike. Validated again when saved: a post deleted, or a user banned / deleted meanwhile, makes it
+ * a no-op (never a foreign-key error that would block the queue).
+ */
+export function likeOp(ctx: AppContext, postId: string, userId: string, liked: boolean): WriteOp {
+  const at = ctx.clock.now();
+  return {
+    key: `like:${postId}:${userId}`,
+    priority: 'normal',
+    apply: async (db) => {
+      await db.$transaction(async (tx) => {
+        const [post, user] = await Promise.all([
+          tx.communityPost.count({ where: { id: postId, deletedAt: null } }),
+          tx.user.count({ where: { id: userId, bannedAt: null } }),
+        ]);
+        if (post === 0 || user === 0) return;
+        await writeLike(tx, postId, userId, liked, at);
+      });
+    },
+  };
 }

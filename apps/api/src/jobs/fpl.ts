@@ -270,6 +270,18 @@ export const cleanupJob: Job = {
   // other reasons, otherwise once a day, so it never wakes Neon on its own more than that.
   everyMs: HOUR,
   idleEveryMs: 24 * HOUR,
+  /**
+   * While the database sleeps, the daily fallback only runs once something urgent is known to be due (the previous
+   * run stored `nextDueAt`, see nextCleanupAt), at least every CLEANUP_MAX_IDLE_MS. While the database is awake
+   * anyway the hourly run rides along as before.
+   */
+  async plan(ctx) {
+    const due = ctx.state['nextDueAt'];
+    if (!ctx.dbAwake && typeof due === 'number' && ctx.now.getTime() < due) {
+      return { run: false, summary: `nothing to clean before ${new Date(due).toISOString()}` };
+    }
+    return { run: true, reason: ctx.dbAwake ? 'database awake' : 'something is due' };
+  },
   async run(ctx) {
     const { app } = ctx;
     const now = app.clock.now();
@@ -313,11 +325,33 @@ export const cleanupJob: Job = {
       new Date(now.getTime() - NOTIFICATION_LOG_RETENTION_MS),
     );
     const sessions = await deleteInBatches(app, 'Session', 'expiresAt', now);
+    const nextDueAt = await nextCleanupAt(app, now, pending > 0 || removedImages >= 500);
     return {
+      state: { ...ctx.state, nextDueAt },
       summary: `${hidden.count} stories hidden, ${deleted} media files deleted, ${uploads} unused uploads deleted, ${removedImages} deleted-post images purged, ${pending} pending files deleted, ${logs} old notification logs and ${sessions} expired sessions deleted`,
     };
   },
 };
+
+/** The cleanup's daily fallback runs at least this often while the database sleeps, due or not. */
+export const CLEANUP_MAX_IDLE_MS = 7 * 24 * HOUR;
+
+/**
+ * When the next cleanup must run even if the database sleeps (ms), from what is in the database right after a run.
+ * Only what can't wait for a burst counts: unused uploads (a photo the fan never posted) reaching their TTL, and
+ * file deletes that failed. Expired stories are already hidden at read time, expired sessions are refused at read
+ * time, and story media / notification-log / session retention is storage housekeeping: those ride the bursts
+ * (hourly while the database is awake), and the fallback runs at least every CLEANUP_MAX_IDLE_MS anyway.
+ */
+async function nextCleanupAt(app: AppContext, now: Date, retryNow: boolean): Promise<number> {
+  const nowMs = now.getTime();
+  if (retryNow) return nowMs + HOUR;
+  const upload = await app.prisma.upload.aggregate({ where: { usedAt: null }, _min: { createdAt: true } });
+  const oldest = upload._min.createdAt;
+  const uploadDue =
+    oldest === null || oldest === undefined ? Infinity : oldest.getTime() + UNUSED_UPLOAD_TTL_MS;
+  return Math.max(nowMs + MINUTE, Math.min(nowMs + CLEANUP_MAX_IDLE_MS, uploadDue));
+}
 
 export const UPLOAD_CLEANUP_BATCH = 500;
 

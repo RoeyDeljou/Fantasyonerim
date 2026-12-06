@@ -330,6 +330,26 @@ describe('job community_captain', () => {
     expect(live.rows.find((r: { kind: string }) => r.kind === 'community').playerId).toBe(3);
   });
 
+  it('votes queued in memory while the database sleeps (write-behind) show at once and are counted at the lock', async () => {
+    const users = await fans(3);
+    // Each fan has seen the vote card (their pick is known in memory).
+    for (const u of users) expect((await getState(u.token)).state?.myPick).toBeNull();
+    clock.advance(10 * MIN);
+    for (const [i, u] of users.entries()) {
+      expect((await vote(u.token, { event: 12, playerId: i === 2 ? 1 : 3 })).statusCode).toBe(200);
+    }
+    expect(app.writeBehind.has('vote:')).toBe(true);
+    expect(await prisma.communityCaptainVote.count()).toBe(0);
+    expect((await getState(users[2]!.token)).state).toMatchObject({ myPick: 1, voters: 3 });
+    // The runner flushes the queue before any job runs: the lock sees every vote.
+    pastDeadline();
+    expect(await runJob()).toBe('ok');
+    expect(await prisma.communityCaptainResult.findUniqueOrThrow({ where: { event: 12 } })).toMatchObject({
+      winnerPlayerId: 3,
+      totalVotes: 3,
+    });
+  });
+
   it('copies the latest earlier battle (labels, tags, linked teams; FPL Lad empty) when GW N has none', async () => {
     const admin = await adminToken(app, prisma);
     fpl.addEntry(555);

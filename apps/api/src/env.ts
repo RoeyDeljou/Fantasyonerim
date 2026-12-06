@@ -128,6 +128,15 @@ export const EnvSchema = z
      * off. Skipped on days nothing changed. Only with MEDIA_STORE=s3 (a local disk is no backup).
      */
     DB_BACKUPS: z.enum(['auto', 'daily', 'weekly', 'off']).default('auto'),
+    /**
+     * The encrypted boot snapshot of the in-memory state (perf/snapshot.ts, docs/OPERATIONS.md "Boot snapshot"):
+     * `on` (default; only with MEDIA_STORE=s3) or `off` (every boot warms up from the database).
+     */
+    BOOT_SNAPSHOT: z.enum(['on', 'off']).default('on'),
+    // Longest a like / vote / pref toggle waits in memory while the database sleeps (= crash-loss window).
+    WRITE_BEHIND_FLUSH_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
+    /** Set by Render: the deployed commit. Job memos in a boot snapshot are only restored by the same code. */
+    RENDER_GIT_COMMIT: z.string().optional(),
   })
   .superRefine((env, ctx) => {
     const origins = parseOrigins(env.CORS_ORIGINS);

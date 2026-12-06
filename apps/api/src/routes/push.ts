@@ -15,7 +15,9 @@ import type { AppContext } from '../context.js';
 import { ApiHttpError } from '../errors.js';
 import { PUSH_ICON } from '../news/pushNews.js';
 import { testPushCopy } from '../push/copy.js';
-import { notify } from '../push/notify.js';
+import { notify, type PrefValues } from '../push/notify.js';
+import { DriftMemo } from '../perf/drift.js';
+import type { WriteOp } from '../perf/writeBehind.js';
 import { pushServiceOf } from '../push/stats.js';
 import { parseInput, serialize } from '../validate.js';
 
@@ -122,49 +124,65 @@ export function pushRoutes(
     return reply.code(204).send();
   });
 
+  // The viewer's prefs in memory (DriftTtl): the toggles are write-behind, the screen reads them from here.
+  const prefsMemo = new DriftMemo<PrefValues>(ctx.hot.drift, 5000);
+  const readPrefs = (userId: string) =>
+    prefsMemo.get(userId, async () => {
+      await ctx.writeBehind.flushFor(`prefs:${userId}`);
+      const prefs = await prisma.notificationPrefs.findUnique({ where: { userId } });
+      return {
+        news: prefs?.news ?? true,
+        fpl: prefs?.fpl ?? true,
+        live: prefs?.live ?? true,
+        community: prefs?.community ?? true,
+        league: prefs?.league ?? true,
+        captain: prefs?.captain ?? true,
+      };
+    });
+
   app.get('/v1/me/notification-prefs', async (request) => {
     const { user } = await auth.requireUser(request);
-    const prefs = await prisma.notificationPrefs.findUnique({ where: { userId: user.id } });
-    return serialize(NotificationPrefsSchema, {
-      news: prefs?.news ?? true,
-      fpl: prefs?.fpl ?? true,
-      live: prefs?.live ?? true,
-      community: prefs?.community ?? true,
-      league: prefs?.league ?? true,
-      captain: prefs?.captain ?? true,
-    });
+    return serialize(NotificationPrefsSchema, await readPrefs(user.id));
   });
 
-  app.put('/v1/me/notification-prefs', { config: { rateLimit: writeLimit } }, async (request) => {
-    const { user } = await auth.requireUser(request);
-    const body = parseInput(NotificationPrefsSchema, request.body);
-    // `league` / `captain` are optional on input (older clients don't send them): the schema defaults them to
-    // true, so only a value the client actually sent overwrites the stored one.
-    const update = {
-      news: body.news,
-      fpl: body.fpl,
-      live: body.live,
-      community: body.community,
-      ...(sent(request.body, 'league') ? { league: body.league } : {}),
-      ...(sent(request.body, 'captain') ? { captain: body.captain } : {}),
-    };
-    const before = await prisma.notificationPrefs.findUnique({ where: { userId: user.id } });
-    const saved = await prisma.notificationPrefs.upsert({
-      where: { userId: user.id },
-      update,
-      create: { userId: user.id, ...update },
-    });
-    // No row behaves as all-on; only an effective change of a pref changes who gets what.
-    if (PREF_KEYS.some((k) => (before?.[k] ?? true) !== saved[k])) ctx.audience.changed();
-    return serialize(NotificationPrefsSchema, {
-      news: saved.news,
-      fpl: saved.fpl,
-      live: saved.live,
-      community: saved.community,
-      league: saved.league,
-      captain: saved.captain,
-    });
-  });
+  app.put(
+    '/v1/me/notification-prefs',
+    { config: { rateLimit: writeLimit, cachedAuth: true } },
+    async (request) => {
+      const { user } = await auth.requireUser(request);
+      const body = parseInput(NotificationPrefsSchema, request.body);
+      // `league` / `captain` are optional on input (older clients don't send them): the schema defaults them to
+      // true, so only a value the client actually sent overwrites the stored one.
+      const before = await readPrefs(user.id);
+      const saved: PrefValues = {
+        news: body.news,
+        fpl: body.fpl,
+        live: body.live,
+        community: body.community,
+        league: sent(request.body, 'league') ? body.league : before.league,
+        captain: sent(request.body, 'captain') ? body.captain : before.captain,
+      };
+      prefsMemo.set(user.id, saved);
+      // Write-behind: saved with the next burst (and before anything that reads prefs from the database — the
+      // live alerts' recipient list, every notification — see perf/writeBehind.ts).
+      ctx.writeBehind.enqueue(prefsOp(user.id, saved));
+      // No row behaves as all-on; only an effective change of a pref changes who gets what.
+      if (PREF_KEYS.some((k) => before[k] !== saved[k])) ctx.audience.changed();
+      return serialize(NotificationPrefsSchema, saved);
+    },
+  );
+}
+
+/** A queued prefs save (absolute: last write wins); a user deleted meanwhile makes it a no-op. */
+export function prefsOp(userId: string, prefs: PrefValues): WriteOp {
+  return {
+    key: `prefs:${userId}`,
+    priority: 'normal',
+    apply: async (db) => {
+      if ((await db.user.count({ where: { id: userId } })) === 0) return;
+      await db.notificationPrefs.upsert({ where: { userId }, update: prefs, create: { userId, ...prefs } });
+    },
+  };
 }
 
 const PREF_KEYS = ['news', 'fpl', 'live', 'community', 'league', 'captain'] as const;

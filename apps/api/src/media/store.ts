@@ -1,6 +1,6 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
-import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 /**
  * Where re-hosted media lives (Instagram CDN URLs expire, so every Instagram image/video is copied here).
@@ -13,6 +13,11 @@ export interface MediaStore {
   delete(key: string): Promise<void>;
   /** Local store only: read back for the GET /media/* route. */
   read?(key: string): Promise<{ bytes: Uint8Array; contentType: string } | null>;
+  /**
+   * Reads a private object back with the store's own credentials (never through the public URL): the boot
+   * snapshot (perf/snapshot.ts). null = no such object.
+   */
+  get?(key: string): Promise<Uint8Array | null>;
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -48,8 +53,9 @@ export const UPLOAD_CDN_TTL_SEC = 24 * 60 * 60;
  * `s-maxage` was added; keep the two in sync.
  */
 export function mediaCacheControl(key: string): string {
-  // Encrypted database backups (jobs/backup.ts): never cached by a browser or a CDN.
-  if (key.startsWith('backups/')) return 'private, no-store, max-age=0';
+  // Encrypted database backups (jobs/backup.ts) and the encrypted boot snapshot (perf/snapshot.ts): never cached
+  // by a browser or a CDN.
+  if (key.startsWith('backups/') || key.startsWith('snapshots/')) return 'private, no-store, max-age=0';
   return key.startsWith('uploads/')
     ? `public, max-age=${UPLOAD_BROWSER_TTL_SEC}, s-maxage=${UPLOAD_CDN_TTL_SEC}`
     : `public, max-age=31536000, s-maxage=${MEDIA_CDN_TTL_SEC}, immutable`;
@@ -102,6 +108,10 @@ export class LocalDiskMediaStore implements MediaStore {
       return null;
     }
   }
+
+  async get(key: string): Promise<Uint8Array | null> {
+    return (await this.read(key))?.bytes ?? null;
+  }
 }
 
 export interface S3MediaStoreConfig {
@@ -143,5 +153,18 @@ export class S3MediaStore implements MediaStore {
 
   async delete(key: string): Promise<void> {
     await this.client.send(new DeleteObjectCommand({ Bucket: this.config.bucket, Key: key }));
+  }
+
+  async get(key: string): Promise<Uint8Array | null> {
+    if (!isSafeKey(key)) throw new Error(`Unsafe media key: ${key}`);
+    try {
+      const out = await this.client.send(new GetObjectCommand({ Bucket: this.config.bucket, Key: key }));
+      if (out.Body === undefined) return null;
+      return await out.Body.transformToByteArray();
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NoSuchKey' || name === 'NotFound') return null;
+      throw err;
+    }
   }
 }

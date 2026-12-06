@@ -223,6 +223,11 @@ describe('sessions', () => {
     clock.advance(300 * DAY_MS);
     const mid = await app.inject({ method: 'GET', url: '/v1/me', headers: bearer(auth.token) });
     expect(mid.statusCode).toBe(200);
+    // Served from the session cache: the touch is a lazy write-behind op (it never wakes the database on its own),
+    // saved with the next burst or on shutdown.
+    expect((await prisma.session.findFirstOrThrow()).expiresAt).toEqual(before.expiresAt);
+    expect(app.writeBehind.keys()).toEqual([expect.stringMatching(/^session-touch:/)]);
+    await app.writeBehind.flush();
     const slid = await prisma.session.findFirstOrThrow();
     expect(slid.expiresAt.getTime()).toBe(clock.now().getTime() + 365 * DAY_MS);
 

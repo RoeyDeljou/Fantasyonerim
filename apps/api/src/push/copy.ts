@@ -353,3 +353,20 @@ function fplLadCaptainFailedCopyText(locale: Locale, gameweek: number): PushText
       };
 }
 export const fplLadCaptainFailedCopy = rtlCopy(fplLadCaptainFailedCopyText);
+
+// ---------- database usage (admins) ----------
+
+/** Admins: the month's projected Neon compute is heading for `percent` % of the free plan's monthly allowance. */
+function dbUsageCopyText(locale: Locale, percent: number): PushText {
+  const p = Math.round(percent);
+  return locale === 'he'
+    ? {
+        title: `צריכת מסד הנתונים בדרך ל-${p}% מהמכסה החודשית`,
+        body: 'פרטים במסוף הניהול (שימוש במסד הנתונים).',
+      }
+    : {
+        title: `Database usage is heading for ${p}% of the monthly allowance`,
+        body: 'Details in the admin console (database usage).',
+      };
+}
+export const dbUsageCopy = rtlCopy(dbUsageCopyText);

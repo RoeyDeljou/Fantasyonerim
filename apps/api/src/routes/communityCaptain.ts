@@ -26,6 +26,7 @@ import { RESOLVE_GRACE_MS, displayWindow, targetWindow, windowOf } from '../comm
 import { requireWriter } from '../community/guard.js';
 import { eventsWithOver } from '../gwOver.js';
 import type { AppContext } from '../context.js';
+import type { WriteOp } from '../perf/writeBehind.js';
 import { badRequest, conflict, notFound } from '../errors.js';
 import { CACHE_CONTROL, sendHot } from '../perf/http.js';
 import { parseInput, serialize } from '../validate.js';
@@ -135,44 +136,59 @@ export function communityCaptainRoutes(
     return stateFor(viewer.user.id);
   });
 
-  app.put('/v1/community-captain', { config: { rateLimit: writeLimit } }, async (request, reply) => {
-    const { user } = await requireWriter(auth, request);
-    const body = parseInput(CommunityCaptainVoteBodySchema, request.body);
-    const now = ctx.clock.now();
-    const bootstrap = await ctx.fpl.getBootstrap();
-    const events = await voteEvents(bootstrap, now.getTime());
-    const target = targetWindow(events, now.getTime());
-    if (target === null || body.event !== target.event) {
-      const asked = windowOf(events, body.event, now.getTime());
-      if (asked === null) throw badRequest(`Gameweek ${body.event} does not exist`);
-      if (asked.status === 'locked') {
-        throw conflict(`Voting for gameweek ${body.event} is closed: its deadline has passed`);
+  app.put(
+    '/v1/community-captain',
+    { config: { rateLimit: writeLimit, cachedAuth: true } },
+    async (request, reply) => {
+      const { user } = await requireWriter(auth, request);
+      const body = parseInput(CommunityCaptainVoteBodySchema, request.body);
+      const now = ctx.clock.now();
+      const bootstrap = await ctx.fpl.getBootstrap();
+      const events = await voteEvents(bootstrap, now.getTime());
+      const target = targetWindow(events, now.getTime());
+      if (target === null || body.event !== target.event) {
+        const asked = windowOf(events, body.event, now.getTime());
+        if (asked === null) throw badRequest(`Gameweek ${body.event} does not exist`);
+        if (asked.status === 'locked') {
+          throw conflict(`Voting for gameweek ${body.event} is closed: its deadline has passed`);
+        }
+        throw badRequest(
+          target === null
+            ? 'There is no gameweek to vote for right now'
+            : `You can only vote for gameweek ${target.event}`,
+        );
       }
-      throw badRequest(
-        target === null
-          ? 'There is no gameweek to vote for right now'
-          : `You can only vote for gameweek ${target.event}`,
-      );
-    }
-    if (target.status === 'not_open') {
-      throw conflict(
-        `Voting for gameweek ${target.event} opens when gameweek ${target.opensAfterEvent ?? target.event - 1} ends`,
-      );
-    }
-    if (!bootstrap.players.some((p) => p.id === body.playerId)) {
-      throw badRequest(`Unknown player id ${body.playerId}`);
-    }
-    await prisma.communityCaptainVote.upsert({
-      where: { event_userId: { event: body.event, userId: user.id } },
-      update: { playerId: body.playerId },
-      create: { event: body.event, userId: user.id, playerId: body.playerId, createdAt: now },
-    });
-    // The voters count may have changed too: drop the tally before the state below is read.
-    ctx.hot.community.setMyVote(body.event, user.id, body.playerId);
-    ctx.hot.invalidateCommunityVotes();
-    reply.header('cache-control', CACHE_CONTROL.private).header('vary', 'authorization');
-    return stateFor(user.id);
-  });
+      if (target.status === 'not_open') {
+        throw conflict(
+          `Voting for gameweek ${target.event} opens when gameweek ${target.opensAfterEvent ?? target.event - 1} ends`,
+        );
+      }
+      if (!bootstrap.players.some((p) => p.id === body.playerId)) {
+        throw badRequest(`Unknown player id ${body.playerId}`);
+      }
+      const known = ctx.hot.community.knownVote(body.event, user.id);
+      if (known !== undefined) {
+        // Write-behind (perf/writeBehind.ts): the viewer's pick and the voters count change in memory now, the row
+        // is saved in the next burst — and always before the deadline lock reads the votes (the job runner flushes
+        // the queue before every run).
+        ctx.hot.community.applyVote(body.event, user.id, body.playerId, known === null);
+        ctx.hot.cache.invalidate(COMMUNITY_CAPTAIN_HOT_KEY);
+        ctx.writeBehind.enqueue(voteOp(body.event, user.id, body.playerId, now));
+      } else {
+        await ctx.writeBehind.flushFor(`vote:${body.event}:${user.id}`);
+        await prisma.communityCaptainVote.upsert({
+          where: { event_userId: { event: body.event, userId: user.id } },
+          update: { playerId: body.playerId },
+          create: { event: body.event, userId: user.id, playerId: body.playerId, createdAt: now },
+        });
+        // The voters count may have changed too: drop the tally before the state below is read.
+        ctx.hot.community.setMyVote(body.event, user.id, body.playerId);
+        ctx.hot.invalidateCommunityVotes();
+      }
+      reply.header('cache-control', CACHE_CONTROL.private).header('vary', 'authorization');
+      return stateFor(user.id);
+    },
+  );
 
   // ---------- admin ----------
 
@@ -278,4 +294,21 @@ export function communityCaptainRoutes(
       return adminView(asked.event);
     });
   });
+}
+
+/** A queued vote (absolute: last write wins). A user banned / deleted meanwhile makes it a no-op. */
+export function voteOp(event: number, userId: string, playerId: number, at: Date): WriteOp {
+  return {
+    key: `vote:${event}:${userId}`,
+    priority: 'normal',
+    apply: async (db) => {
+      const ok = await db.user.count({ where: { id: userId, bannedAt: null } });
+      if (ok === 0) return;
+      await db.communityCaptainVote.upsert({
+        where: { event_userId: { event, userId } },
+        update: { playerId },
+        create: { event, userId, playerId, createdAt: at },
+      });
+    },
+  };
 }

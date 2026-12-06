@@ -18,7 +18,7 @@ import { badRequest, notFound } from '../errors.js';
 import { toNewsItem } from '../news/serialize.js';
 import type { HotPolicy } from '../perf/hotCache.js';
 import { BOOT_FRESH_MS, HOT_POLICY } from '../perf/hotData.js';
-import { CACHE_CONTROL, sendHot } from '../perf/http.js';
+import { CACHE_CONTROL, notModified, sendHot } from '../perf/http.js';
 import { parseInput, serialize } from '../validate.js';
 import { cleanQuery } from './query.js';
 
@@ -101,6 +101,9 @@ export function newsRoutes(app: FastifyInstance, ctx: AppContext): void {
       );
     }
     const key = `news:page:${filter ?? 'all'}:${query.limit}:${query.cursor ?? ''}`;
+    // Versioned ETag (read before the body): an unchanged feed is a 304 from memory.
+    const etag = ctx.versions.etag('news', null, key);
+    if (notModified(request, reply, etag, CACHE_CONTROL.news)) return reply;
     const { body } = await ctx.hot.cache.get(
       key,
       ctx.hot.driftPolicy(key, HOT_POLICY.news, BOOT_FRESH_MS.news),
@@ -137,12 +140,14 @@ export function newsRoutes(app: FastifyInstance, ctx: AppContext): void {
         };
       },
     );
-    return sendHot(request, reply, body, CACHE_CONTROL.news);
+    return sendHot(request, reply, body, CACHE_CONTROL.news, [], etag);
   });
 
   // The filter chips that have something to show, in display order: one grouped query over visible items.
   app.get('/v1/news/filters', async (request, reply) => {
     const filtersKey = 'news:filters';
+    const etag = ctx.versions.etag('news', null, filtersKey);
+    if (notModified(request, reply, etag, NEWS_FILTERS_CACHE_CONTROL)) return reply;
     const policy = ctx.hot.driftPolicy(filtersKey, HOT_POLICY.news, BOOT_FRESH_MS.news);
     const { body } = await ctx.hot.cache.get(filtersKey, policy, async () => {
       const groups = await prisma.newsItem.groupBy({
@@ -159,7 +164,7 @@ export function newsRoutes(app: FastifyInstance, ctx: AppContext): void {
           }),
       };
     });
-    return sendHot(request, reply, body, NEWS_FILTERS_CACHE_CONTROL);
+    return sendHot(request, reply, body, NEWS_FILTERS_CACHE_CONTROL, [], etag);
   });
 
   app.get('/v1/news/stories', async (request, reply) => {
@@ -179,6 +184,8 @@ export function newsRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.get('/v1/news/:id', async (request, reply) => {
     const { id } = parseInput(ParamsSchema, request.params);
     const itemKey = `news:item:${id}`;
+    const etag = ctx.versions.etag('news', null, itemKey);
+    if (notModified(request, reply, etag, CACHE_CONTROL.news)) return reply;
     const { body } = await ctx.hot.cache.get(
       itemKey,
       ctx.hot.driftPolicy(itemKey, HOT_POLICY.news, BOOT_FRESH_MS.news),
@@ -188,6 +195,6 @@ export function newsRoutes(app: FastifyInstance, ctx: AppContext): void {
         return { build: () => serialize(NewsItemSchema, toNewsItem(row, ctx.mediaUrl)) };
       },
     );
-    return sendHot(request, reply, body, CACHE_CONTROL.news);
+    return sendHot(request, reply, body, CACHE_CONTROL.news, [], etag);
   });
 }

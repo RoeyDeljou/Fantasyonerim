@@ -48,7 +48,7 @@ export class DriftTtl {
  * kept, `delete` / `clear` drop entries at once (a load in flight when dropped is never stored), LRU-bounded.
  */
 export class DriftMemo<V> {
-  private readonly entries = new Map<string, { at: number; value: Promise<V> }>();
+  private readonly entries = new Map<string, { at: number; value: Promise<V>; settled?: { v: V } }>();
 
   constructor(
     private readonly drift: DriftTtl,
@@ -63,17 +63,42 @@ export class DriftMemo<V> {
       this.entries.set(key, hit);
       return hit.value;
     }
-    const entry = { at: this.drift.now(), value: load() };
+    const entry: { at: number; value: Promise<V>; settled?: { v: V } } = {
+      at: this.drift.now(),
+      value: load(),
+    };
     this.put(key, entry);
-    entry.value.catch(() => {
-      if (this.entries.get(key) === entry) this.entries.delete(key);
-    });
+    entry.value.then(
+      (v) => {
+        entry.settled = { v };
+      },
+      () => {
+        if (this.entries.get(key) === entry) this.entries.delete(key);
+      },
+    );
     return entry.value;
   }
 
-  /** Stores a value known from a write made by this process. */
-  set(key: string, value: V): void {
-    this.put(key, { at: this.drift.now(), value: Promise.resolve(value) });
+  /** Stores a value known from a write made by this process (or restored: `at` = when it counts as stored). */
+  set(key: string, value: V, at = this.drift.now()): void {
+    this.put(key, { at, value: Promise.resolve(value), settled: { v: value } });
+  }
+
+  /** The value of a key if it is loaded (any age), without loading. */
+  peek(key: string): V | undefined {
+    return this.entries.get(key)?.settled?.v;
+  }
+
+  /** Every loaded entry (boot snapshot). */
+  settledEntries(): { key: string; at: number; value: V }[] {
+    const out: { key: string; at: number; value: V }[] = [];
+    for (const [key, e] of this.entries)
+      if (e.settled !== undefined) out.push({ key, at: e.at, value: e.settled.v });
+    return out;
+  }
+
+  keys(): string[] {
+    return [...this.entries.keys()];
   }
 
   delete(key: string): void {
@@ -88,7 +113,7 @@ export class DriftMemo<V> {
     return this.entries.size;
   }
 
-  private put(key: string, entry: { at: number; value: Promise<V> }): void {
+  private put(key: string, entry: { at: number; value: Promise<V>; settled?: { v: V } }): void {
     this.entries.delete(key);
     this.entries.set(key, entry);
     while (this.entries.size > this.max) {

@@ -107,6 +107,8 @@ export async function backfillImageVariants(
 
 /** Memo: when a batch last found nothing (the back-fill then re-checks only while the DB is awake anyway). */
 const EMPTY_AT = 'emptyAt';
+const WAIT_SINCE = 'waitSince';
+const FIRST_CHECK_MAX_WAIT_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const imageVariantsJob: Job = {
   name: 'image_variants',
@@ -119,6 +121,15 @@ export const imageVariantsJob: Job = {
     if (await liveFixtureNow(ctx.app)) return { run: false, summary: 'a fixture is live' };
     if (typeof ctx.memo[EMPTY_AT] === 'number' && !ctx.dbAwake) {
       return { run: false, summary: 'backlog empty (re-checked while the database is awake)' };
+    }
+    if (!ctx.dbAwake) {
+      // Not checked yet in this process (e.g. right after a restart): ride the next burst, at the latest a week
+      // (a safety net: ingest and uploads make their variants themselves).
+      const since = typeof ctx.memo[WAIT_SINCE] === 'number' ? ctx.memo[WAIT_SINCE] : ctx.now.getTime();
+      ctx.memo[WAIT_SINCE] = since;
+      if (ctx.now.getTime() - since < FIRST_CHECK_MAX_WAIT_MS) {
+        return { run: false, summary: 'first check rides the next database burst' };
+      }
     }
     return { run: true, reason: 'back-fill batch' };
   },

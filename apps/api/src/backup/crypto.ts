@@ -26,6 +26,16 @@ export function deriveBackupKey(secretsKey: Buffer): Buffer {
   return Buffer.from(hkdfSync('sha256', secretsKey, HKDF_SALT, HKDF_INFO, 32));
 }
 
+const SNAPSHOT_HKDF_SALT = Buffer.from('fantasyonerim/app-snapshot', 'utf8');
+
+/**
+ * The boot snapshot's key (perf/snapshot.ts): the same construction with its own salt, so it is neither the backup
+ * key nor the key that protects the stored social tokens.
+ */
+export function deriveSnapshotKey(secretsKey: Buffer): Buffer {
+  return Buffer.from(hkdfSync('sha256', secretsKey, SNAPSHOT_HKDF_SALT, HKDF_INFO, 32));
+}
+
 export function encryptBackup(key: Buffer, plaintext: Buffer): Buffer {
   const iv = randomBytes(IV_BYTES);
   const cipher = createCipheriv('aes-256-gcm', key, iv);

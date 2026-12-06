@@ -156,6 +156,9 @@ interface PodcastMemo {
   thumbs: { more: boolean; rechecks: { id: string; spotifyUrl: string; checkedAt: number }[] };
 }
 const MEMO_KEY = 'podcast';
+/** Memo: since when the plan waits for a burst to load the episodes (no memo yet). */
+const MEMO_WAIT_KEY = 'memoWaitSince';
+const MEMO_MAX_WAIT_MS = 6 * 60 * 60 * 1000;
 
 function readMemo(memo: Record<string, unknown>): PodcastMemo | null {
   const value = memo[MEMO_KEY];
@@ -381,7 +384,16 @@ export const podcastJob: Job = {
     const carry: PodcastCarry = { podcast: true, content: poll.carry, feedResolvers, relink: null };
     if (poll.changed) return { run: true, reason: poll.reason, carry };
     const memo = readMemo(ctx.memo);
-    if (memo === null) return { run: true, reason: 'first check since start', carry };
+    if (memo === null) {
+      // The episodes the relink / thumbnail checks need come from the database: read them with the next burst
+      // (a restart restored from the boot snapshot normally has them already), at the latest after 6 h.
+      const since = typeof ctx.memo[MEMO_WAIT_KEY] === 'number' ? ctx.memo[MEMO_WAIT_KEY] : ctx.now.getTime();
+      ctx.memo[MEMO_WAIT_KEY] = since;
+      if (ctx.dbAwake || ctx.now.getTime() - since >= MEMO_MAX_WAIT_MS) {
+        return { run: true, reason: 'first check since start', carry };
+      }
+      return { run: false, summary: `${poll.reason}; episodes loaded with the next database burst` };
+    }
 
     const nowMs = ctx.now.getTime();
     if (nowMs - lastRelinkOf(ctx.state, ctx.memo) >= RELINK_EVERY_MS) {

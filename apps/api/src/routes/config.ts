@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../context.js';
-import { CACHE_CONTROL, sendHot } from '../perf/http.js';
+import { CACHE_CONTROL, notModified, sendHot } from '../perf/http.js';
 
 export function configRoutes(app: FastifyInstance, ctx: AppContext): void {
   // Render's health check (and anything pinging the host). Never touches the database, so pings don't keep Neon
@@ -15,7 +15,12 @@ export function configRoutes(app: FastifyInstance, ctx: AppContext): void {
   });
 
   app.get('/v1/config', async (request, reply) => {
+    // Versioned ETag (read before the body): unchanged config is a 304 from memory. A degraded (DB outage) config
+    // keeps its body hash, so it is never mistaken for the real one.
+    const etag = ctx.versions.etag('config', null);
+    if (notModified(request, reply, etag, CACHE_CONTROL.config)) return reply;
     const { body } = await ctx.hot.config();
-    return sendHot(request, reply, body, CACHE_CONTROL.config);
+    const degraded = ctx.hot.cache.ageOf('config') === null;
+    return sendHot(request, reply, body, CACHE_CONTROL.config, [], degraded ? body.etag : etag);
   });
 }

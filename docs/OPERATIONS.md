@@ -4,16 +4,16 @@
 
 The API backs up the whole database by itself — no extra service, no new secret (`apps/api/src/jobs/backup.ts`).
 
-| What          | How                                                                                                                                                                                                                                                                                                                              |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Content       | Every table except Prisma's `_prisma_migrations`, from one consistent snapshot (`REPEATABLE READ`), as gzip'd NDJSON: a manifest line (format, time, latest migration, per-table columns and row counts, content signature), one line per row (`to_jsonb`), an end marker. Tables in foreign-key order.                          |
-| Encryption    | AES-256-GCM, random IV, auth tag. Key = HKDF-SHA256 of `SECRETS_KEY` (never `SECRETS_KEY` itself). Without `SECRETS_KEY` a backup is useless — **keep a copy of `SECRETS_KEY` outside Render** (password manager).                                                                                                               |
-| Where         | The media bucket (B2), `backups/<Israel date>-<24 random chars>.fbk`, `Cache-Control: private, no-store`. The bucket is public-read, so the name is unguessable and the content encrypted. Backups are never listed by the API or the web app.                                                                                   |
-| When          | Once a day from 04:00 Israel time, at the first moment the database is awake anyway (another job, a user); if none came by 12:00 it wakes the database itself. A day where nothing changed is skipped after a signature check that costs a few bytes of Neon transfer.                                                           |
-| How often     | `DB_BACKUPS=auto` (default): daily while a full export reads ≤ 16 MB from Neon; weekly once it is bigger (a daily one would then use > ~10 % of the free plan's 5 GB monthly transfer). `daily`, `weekly` or `off` force it. Only with `MEDIA_STORE=s3`.                                                                         |
-| Retention     | Every backup of the last 14 days + one per week (the newest on or before each Sunday) for 8 weeks; older ones are deleted (best effort, retried at the next backup).                                                                                                                                                             |
-| Where to look | The `db_backup` job state (`SELECT state FROM "JobLease" WHERE name = 'db_backup'`: last backup time, object key, size, row counts, migration, the kept list, the last failure) and the server log line `db backup stored` (object key, sizes). With the database lost: the B2 console (bucket → `backups/`), or `--list` below. |
-| Failures      | Recorded in the job state and retried after 2 h. Never while the database is down (DB outage mode).                                                                                                                                                                                                                              |
+| What          | How                                                                                                                                                                                                                                                                                                                                                 |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Content       | Every table except Prisma's `_prisma_migrations`, from one consistent snapshot (`REPEATABLE READ`), as gzip'd NDJSON: a manifest line (format, time, latest migration, per-table columns and row counts, content signature), one line per row (`to_jsonb`), an end marker. Tables in foreign-key order.                                             |
+| Encryption    | AES-256-GCM, random IV, auth tag. Key = HKDF-SHA256 of `SECRETS_KEY` (never `SECRETS_KEY` itself). Without `SECRETS_KEY` a backup is useless — **keep a copy of `SECRETS_KEY` outside Render** (password manager).                                                                                                                                  |
+| Where         | The media bucket (B2), `backups/<Israel date>-<24 random chars>.fbk`, `Cache-Control: private, no-store`. The bucket is public-read, so the name is unguessable and the content encrypted. Backups are never listed by the API or the web app.                                                                                                      |
+| When          | From 04:00 Israel time, at the first moment the database is awake anyway (another job, a user); if none came by 12:00 it wakes the database itself. Only when the API wrote something since the last backup (in-memory write generation, bookkeeping excluded); otherwise at most a weekly signature check that costs a few bytes of Neon transfer. |
+| How often     | `DB_BACKUPS=auto` (default): daily while a full export reads ≤ 16 MB from Neon; weekly once it is bigger (a daily one would then use > ~10 % of the free plan's 5 GB monthly transfer). `daily`, `weekly` or `off` force it. Only with `MEDIA_STORE=s3`.                                                                                            |
+| Retention     | Every backup of the last 14 days + one per week (the newest on or before each Sunday) for 8 weeks; older ones are deleted (best effort, retried at the next backup).                                                                                                                                                                                |
+| Where to look | The `db_backup` job state (`SELECT state FROM "JobLease" WHERE name = 'db_backup'`: last backup time, object key, size, row counts, migration, the kept list, the last failure) and the server log line `db backup stored` (object key, sizes). With the database lost: the B2 console (bucket → `backups/`), or `--list` below.                    |
+| Failures      | Recorded in the job state and retried after 2 h. Never while the database is down (DB outage mode).                                                                                                                                                                                                                                                 |
 
 "Changed" ignores pure bookkeeping (session last-use / expiry, push-subscription delivery counters, integration
 last-run times and cursors, job leases): those are still in every backup, they just don't trigger one.
@@ -92,3 +92,38 @@ an older migration. It resets serial sequences afterwards (none in today's schem
    news published since then by themselves.
 
 The restored `JobLease` rows carry the jobs' state as of the backup (e.g. content cursors): jobs simply catch up.
+
+## Boot snapshot
+
+To keep Neon asleep across deploys (docs/PERFORMANCE.md, "Boot snapshot"), the API stores an encrypted copy of its
+in-memory caches in the media bucket.
+
+| What        | How                                                                                                                                                                                                                                                                |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Where       | The media bucket (B2), `snapshots/app-state.json.enc`, one object, overwritten. `Cache-Control: private, no-store`; the web host 404s `/media/snapshots/*`.                                                                                                        |
+| Contents    | Session token **hashes** + user id / role / expiry (never a raw token), job runner state, news / config hot data, community overlays (likes, blocks, votes), the usage meter. No social tokens, no WhatsApp session, no passwords.                                 |
+| Encryption  | AES-256-GCM, key = HKDF-SHA256 of `SECRETS_KEY` (salt `fantasyonerim/app-snapshot`, separate from the backups' key). Rotating `SECRETS_KEY` simply makes the next boot ignore it.                                                                                  |
+| When        | Every 15 min if something changed, and on every graceful shutdown (deploy, restart).                                                                                                                                                                               |
+| Restore     | At boot. Ignored (warning `boot snapshot ignored`, the API warms up from the database as before) when older than 24 h, another format version, written against another database schema, undecryptable or invalid. Re-checked against the database once after boot. |
+| Turn it off | `BOOT_SNAPSHOT=off` in Render → Environment (redeploys): nothing is read or written. To discard the current one, delete `snapshots/app-state.json.enc` in the B2 console; it is recreated within 15 minutes.                                                       |
+
+A corrupt or tampered snapshot can't do harm beyond a slower boot: the GCM tag fails (or Zod rejects the content) and
+it is ignored. A **stale but valid** one can only be up to 24 h old and is reconciled at the first database burst
+(at most 6 h later): a session revoked by a direct SQL edit in that window keeps working until then — sign-outs,
+bans and deletions through the API are saved in the snapshot itself.
+
+## Write-behind (likes, votes, pref toggles)
+
+Likes, community-captain votes and notification-pref toggles are saved to the database in batches: at once if it is
+awake, otherwise within `WRITE_BEHIND_FLUSH_MINUTES` (default 5), and always on a graceful shutdown (Render's deploys
+and restarts send SIGTERM). **A crash** (out of memory, host failure) **loses at most the last 5 minutes** of those
+actions; fans see them revert on their next app open. Session-expiry slides wait up to 24 h (harmless). Ops that keep
+failing are logged (`write-behind: op keeps failing, dropped`, error level) — search the logs for `write-behind`.
+
+## Database usage (Neon free plan)
+
+Admin → `GET /v1/admin/db-usage` (the admin console card) shows this month's estimated compute (CU-hours, × 1.1
+calibrated against the Neon console), the month-end projection, minutes per day and what woke the database. Admins
+get one push a month when the projection passes 70 % of the 100 CU-h cap. The hourly `db activity (last hour)` log
+line lists every wake with its cause. Compare with Neon → Project → Usage now and then; if they drift apart by more
+than ~10 %, adjust `NEON_CALIBRATION` (`apps/api/src/perf/usageMeter.ts`).

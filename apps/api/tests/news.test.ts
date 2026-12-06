@@ -385,16 +385,16 @@ describe('x job', () => {
     await connectX();
     fakes.x.next = result([], { cursor: null });
     expect(await app.jobs.run('x')).toBe('ok');
-    expect(fakes.x.configs).toHaveLength(1);
+    expect(fakes.x.cursors).toHaveLength(1);
     // The job wakes every 30 min but X is not called again until 12 h have passed.
     for (let i = 0; i < 23; i++) {
       clock.advance(30 * MINUTE);
       await app.jobs.run('x');
     }
-    expect(fakes.x.configs).toHaveLength(1);
+    expect(fakes.x.cursors).toHaveLength(1);
     clock.advance(30 * MINUTE);
     await app.jobs.run('x');
-    expect(fakes.x.configs).toHaveLength(2);
+    expect(fakes.x.cursors).toHaveLength(2);
     // Admin "sync now" ignores the interval; the console shows the server's next check (12 h later).
     const admin = await adminToken(app, prisma);
     const synced = await app.inject({
@@ -402,7 +402,7 @@ describe('x job', () => {
       url: '/v1/admin/integrations/x/sync',
       headers: bearer(admin),
     });
-    expect(fakes.x.configs).toHaveLength(3);
+    expect(fakes.x.cursors).toHaveLength(3);
     expect(synced.json().nextSyncAt).toBe(new Date(clock.now().getTime() + 12 * HOUR).toISOString());
     // An admin change to the interval and post types applies on the next wake-up.
     await prisma.integrationConfig.update({
@@ -420,11 +420,12 @@ describe('x job', () => {
     });
     clock.advance(30 * MINUTE);
     await app.jobs.run('x');
-    expect(fakes.x.configs).toHaveLength(3);
+    expect(fakes.x.cursors).toHaveLength(3);
     clock.advance(30 * MINUTE);
     await app.jobs.run('x');
-    expect(fakes.x.configs).toHaveLength(4);
-    expect(fakes.x.configs[3]).toMatchObject({
+    expect(fakes.x.cursors).toHaveLength(4);
+    // X calls are counted by fetch (the plan and the run each build a source, the run reuses the plan's fetch).
+    expect(fakes.x.configs.at(-1)).toMatchObject({
       includeLinks: true,
       includePhotos: false,
       includeVideos: true,
@@ -452,13 +453,13 @@ describe('x job', () => {
       fakes.x.next = result([xPost('100', ago(HOUR))], { cursor: '100' });
       await other.jobs.run('x');
       expect(lookups).toBe(1);
-      expect(fakes.x.configs).toHaveLength(1);
+      expect(fakes.x.cursors).toHaveLength(1);
       expect(await prisma.newsItem.count({ where: { source: 'x_post' } })).toBe(1);
       // Not due again for 12 h: no lookup, no fetch on the next wake-ups.
       clock.advance(30 * MINUTE);
       await other.jobs.run('x');
       expect(lookups).toBe(1);
-      expect(fakes.x.configs).toHaveLength(1);
+      expect(fakes.x.cursors).toHaveLength(1);
     } finally {
       await other.close();
     }
@@ -468,7 +469,7 @@ describe('x job', () => {
     await connectX();
     fakes.x.error = new IntegrationUnavailableError('HTTP 503', 503);
     await app.jobs.run('x');
-    expect(fakes.x.configs).toHaveLength(1);
+    expect(fakes.x.cursors).toHaveLength(1);
     fakes.x.error = null;
     const admin = await adminToken(app, prisma);
     const list = await app.inject({ method: 'GET', url: '/v1/admin/integrations', headers: bearer(admin) });
@@ -479,10 +480,10 @@ describe('x job', () => {
     expect(x?.nextSyncAt).toBe(new Date(clock.now().getTime() + HOUR).toISOString());
     clock.advance(30 * MINUTE);
     await app.jobs.run('x');
-    expect(fakes.x.configs).toHaveLength(1);
+    expect(fakes.x.cursors).toHaveLength(1);
     clock.advance(30 * MINUTE);
     await app.jobs.run('x');
-    expect(fakes.x.configs).toHaveLength(2);
+    expect(fakes.x.cursors).toHaveLength(2);
   });
 });
 

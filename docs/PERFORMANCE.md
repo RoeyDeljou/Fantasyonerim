@@ -240,7 +240,8 @@ changed. Since Nov 2026 the database is touched only when there is real work:
     to the run, so upstream is never fetched twice. The podcast's 30-minute relink asks Spotify/Apple/YouTube about
     the recent episodes held in memory, and audio-only episodes' thumbnails are re-checked via oEmbed — the database
     only when something was found. A repeated identical failure is recorded once;
-  - X: DB-free until a fetch is due (admin interval, twice a day by default);
+  - X: DB-free even when a fetch is due (admin interval, twice a day by default): the fetch happens in the plan and
+    its time is kept in memory (and in the boot snapshot); the database only when it found something to write;
   - deadline reminders: only once a reminder's fire time has been crossed (cached bootstrap + cached settings);
   - GW summary / roundup: only when FPL's cached bootstrap shows a GW official that isn't summarized / built yet
     (a GW summary with failed users retries with backoff: 30 min, 1 h, 2 h … ≤ 12 h);
@@ -248,29 +249,45 @@ changed. Since Nov 2026 the database is touched only when there is real work:
     pushed) — so it still locks within ~2 minutes after the deadline;
   - live alerts: the whole observation runs in the plan (see "Live alerts" below) — the database only when an alert
     must actually be sent;
-  - db backup: once a day from 04:00 Israel, riding a moment the database is awake anyway (docs/OPERATIONS.md);
-  - image back-fill: once a batch finds nothing, it re-checks only while the database is awake anyway.
+  - db backup: only when the in-memory **write generation** changed since the last backup (any effective write that
+    is not bookkeeping), else at most a weekly signature check; it still rides a moment the database is awake anyway
+    (docs/OPERATIONS.md);
+  - cleanup: skipped while the database sleeps until the next deletion is actually due (the oldest unused upload's
+    expiry, a pending delete retry, at most a week);
+  - image back-fill: once a batch finds nothing, it re-checks only while the database is awake anyway (the first
+    check after a boot also waits for a burst, up to a week).
 - **Bursts, not drips.** "Awake" = a query in the last minute (`perf/dbActivity.ts`). While awake, a job due within a
   minute runs now, housekeeping (`cleanup`, `idleEveryMs`) catches up (hourly while awake, otherwise once a day),
   integration rows the runs wrote are re-read, and — at most hourly — the in-memory "last checked" times are written
   back to the lease and integration rows. The admin console shows the newer of the stored and in-memory last check.
-  Cached settings / integration rows are refreshed after 10 min only while awake, unconditionally after 12 h.
-- **User traffic stays off the database**: sessions are cached 30 min (writes and admin routes still re-read), the
-  config / news / captain-battle hot data is invalidated on every in-process write and so can keep long TTLs, and
-  the settings / latest captain battle are memoized for 10 min.
+  Cached settings / integration rows are refreshed after 10 min only while awake, unconditionally after 7 days (the
+  API is the only writer; the post-boot reconcile covers a deploy's overlap).
+- **User traffic stays off the database**: see "Sessions", "Write-behind" and "Versions and ETags" below. The config
+  / news / captain-battle hot data is invalidated on every in-process write and so can keep long TTLs.
 - **Retention** (in the cleanup burst, batched 5,000 rows per statement): notification dedupe rows after 90 days,
   expired sessions.
 
 **Measured** (`tests/dbIdle.test.ts`, fake clock, the production schedule: scheduler every 30 s, cron tick and
 `/health` every 5 min, quiet hours 02–07):
 
-| Scenario                                                                     | Before                                  | After                                     |
-| ---------------------------------------------------------------------------- | --------------------------------------- | ----------------------------------------- |
-| 24 h idle (no users, no upstream changes)                                    | 15,668 queries, ~1,195 awake min (20 h) | ~110 queries, ~15 awake min               |
-| Busy evening: 100 users, 134 opens, 2 h                                      | 3,322 queries (24.8 / open)             | ~985 queries (7.4 / open), ~125 min awake |
-| Match day: 3 fixtures over 4 h, 4 goals/assists + 2 league moves, 6 h window | 1,502 queries, ~241 awake min           | ~150 queries, ~25 awake min               |
+| Scenario                                                                     | Before (Oct 2026)                       | Nov 2026                                  | Dec 2026 (this section's last part)                                                                                 |
+| ---------------------------------------------------------------------------- | --------------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 24 h idle (no users, no upstream changes)                                    | 15,668 queries, ~1,195 awake min (20 h) | ~146 queries, ~15 awake min, 3 wakes      | **0 queries, 0 awake min, 0 wakes**                                                                                 |
+| Quiet day + one new podcast episode (fans pushed)                            | —                                       | —                                         | 103 queries, ~5 awake min, **1 wake**                                                                               |
+| Busy evening: 40 fans, 80 opens, 20 likes, 8 pref toggles, 3 h               | —                                       | —                                         | 413 queries, ~121 awake min, 20 wakes (5-min window); 404 / ~73 min / 11 wakes with `WRITE_BEHIND_FLUSH_MINUTES=15` |
+| Busy evening: 100 users, 134 opens, 2 h                                      | 3,322 queries (24.8 / open)             | ~670 queries (5.0 / open), ~124 min awake | 651 queries (4.9 / open), ~124 min awake                                                                            |
+| Match day: 3 fixtures over 4 h, 4 goals/assists + 2 league moves, 6 h window | 1,502 queries, ~241 awake min           | ~188 queries, ~26 awake min               | 210 queries, ~26 awake min (quiet live stretch: 0)                                                                  |
+| 10 signed-in users with the app open 1 h, nothing new                        | —                                       | 0 queries                                 | 0 queries                                                                                                           |
 
-The idle day includes the daily encrypted backup (~35 statements riding an existing burst, no extra awake time).
+"Idle" is the second idle day after a boot (the first one still contains the boot's warm-up, the admin's sign-in and
+the GW roundup catching up). The 100-user evening registers its users during the run (each registration is a
+write), so it stays awake the whole time; the 40-fan evening is the realistic case: fans who signed up earlier open
+the app, and what still wakes the database is their likes / pref toggles (write-behind, below) and the jobs' real
+work.
+
+**Month estimate** for the owner's question (40 active fans): a 3-hour evening every day ≈ 121 awake min → ~60 h,
+8 match days ≈ 3.5 h, episodes / posts ≈ 2 h: ~66 awake hours = **~18 CU-h** (× 0.25 CU × 1.1 calibration), under a
+fifth of the 100 CU-h cap. `GET /v1/admin/db-usage` shows the real month-to-date figure.
 
 ### Live alerts (Dec 2026)
 
@@ -298,23 +315,114 @@ riding along, and the hourly write-back when something else woke the database. D
 is awake as long as people keep arriving (~1.2 awake minutes per active user in the simulation); what matters there
 is the query count (CPU), not the awake time.
 
-The API logs one line per hour, `db activity (last hour)`, with the query count and the estimated awake minutes
-(`DbActivity`, process-local).
+The API logs one line per hour, `db activity (last hour)`, with the query count, the estimated awake minutes, and
+(Dec 2026) **what woke the database**: `wakeCount`, `wakes: [{at, cause}]` (≤ 20) and `awakeByCause` (minutes).
+A cause is the route that sent the first query of an awake window (`"GET /v1/me"`, `"PUT /v1/community/posts/:id/like"`,
+via AsyncLocalStorage set in the first `onRequest` hook), the job (`"job:podcast"`, `"job:load"`, `"job:heartbeat"`),
+a background rider (`"ride:usage"`), the write-behind flush (`"write-behind"`) or `"boot"`. Read these lines first
+when the usage meter climbs.
+
+### Idle connections do not keep Neon awake (no idle `$disconnect`)
+
+We considered closing the Prisma pool after 5 idle minutes. The owner's Neon Monitoring chart (Dec 2026) shows the
+endpoint going **INACTIVE ~5 minutes after the last query burst while the API process was up with its Prisma pool
+open**: idle connections do not block scale-to-zero. Disconnecting would only add a reconnect to the next cold start
+and a race with in-flight queries, so it was dropped. What wakes Neon is queries, and those are attributed above.
+
+### Sessions: DB-free for known sessions (`auth/session.ts`)
+
+A session that this process has verified once is answered from memory for as long as it is valid (its `expiresAt`),
+in a bounded LRU (`SESSION_CACHE_MAX` = 5,000); only the SHA-256 token hash is ever kept (or snapshotted), never
+the token. Every change path evicts it: sign-out, sign-out-everywhere, account deletion, ban, role / email / name
+changes, admin edits. GET/HEAD routes and the write-behind routes (`cachedAuth: true`) use the cache; other writes and
+`/v1/admin/*` still re-read the session. The sliding 1-year expiry is extended in memory and saved as a **lazy**
+write-behind op (it never wakes the database on its own; it rides the next burst, a shutdown, or goes after 24 h).
+Cached sessions are re-verified against the database every ~6 h, only while it is awake anyway (one query per 500).
+
+### Write-behind (`perf/writeBehind.ts`)
+
+Likes / unlikes, community-captain votes and notification-pref toggles are validated by the route, applied to the
+in-memory overlay (the viewer sees their like, the feed's like count, their vote, the voters count, their prefs at
+once) and queued; the session touch above is queued too. The queue is saved in one burst:
+
+- at once when the database is awake anyway;
+- otherwise at most `WRITE_BEHIND_FLUSH_MINUTES` (default 5) after the first queued op — everything queued meanwhile
+  shares that one wake, and a burst that happens first takes them along;
+- before any database read of the same data (`flushFor`: a post's detail, a page past the feed head, the vote
+  tally, the push-recipient list), before every job run (so the community-captain lock counts every vote), before
+  every admin route and other non-cached writes;
+- on graceful shutdown (SIGTERM/SIGINT, i.e. every Render deploy / restart), before the boot snapshot is written.
+
+Coalesced by key (last write wins). Each op re-validates when it is saved (a like on a post deleted meanwhile, or by
+a fan banned meanwhile, is dropped; a vote by a banned fan is dropped). A failed flush is retried with backoff (30 s …
+10 min); while the database is down nothing is attempted; an op failing 8 times for another reason is logged as an
+error and dropped. Queue cap 2,000 ops (then flushed at once).
+
+**Accepted risk:** a crash (OOM, host failure — not a deploy) loses at most one window (5 minutes) of likes, votes
+and pref toggles, and up to 24 h of session-expiry slides (harmless: sessions last a year). Measured: each like that
+arrives while the database sleeps costs one wake ~5 minutes later (shared with everything queued meanwhile); a
+15-minute window cuts a 40-fan evening from ~121 to ~73 awake minutes at the price of a 15-minute crash window.
+
+### Boot snapshot (`perf/snapshot.ts`)
+
+A deploy or restart used to re-read sessions, settings, integrations, job state, the news head and the community
+overlays — one wake per boot plus one per first-time visitor. Now the API keeps an encrypted snapshot of that
+memory in the media bucket, `snapshots/app-state.json.enc`, written every 15 minutes when it changed and on every
+graceful shutdown, and restores it at boot:
+
+- contents: cached sessions (token **hashes**, user id, role, expiry), the job runner's leases / state / memos,
+  the news / config / league-avatars hot entries, the community overlays (heads, likes, blocks, votes), the push
+  audience version, the write generation, the usage meter; Zod-validated on restore;
+- AES-256-GCM, key = HKDF-SHA256 of `SECRETS_KEY` with its own salt (not the backups' key), gzip inside;
+  `Cache-Control: private, no-store`, and the web host 404s `/media/snapshots/*`;
+- ignored (the API warms up from the database as before, with a `boot snapshot ignored` warning) when it is older than
+  24 h, of another format version, written against a different Prisma schema, undecryptable (other `SECRETS_KEY`) or
+  invalid; job memos are only reused when the code version (`RENDER_GIT_COMMIT`) is the same;
+- reconciled: the first time the database is awake anyway after the 10-minute boot overlap (or unconditionally 6 h
+  after a restore), the restored copies are re-checked (leases, integrations, settings, hot data, sessions) and every
+  feed version bumped;
+- only with `MEDIA_STORE=s3` and `BOOT_SNAPSHOT=on` (default). Measured (`tests/bootSnapshot.test.ts`): a signed-in
+  app open right after a redeploy (me, config, versions, news, community) sends **0 queries**.
+
+### Versions and ETags (`perf/versions.ts`, `GET /v1/versions`)
+
+Each feed (`news`, `community`, `config`) has an in-memory version, bumped on every change this process makes or
+sees; every viewer has an overlay version (their likes, blocks, posts). `GET /v1/versions` returns them from memory
+(never the database, not even for an unknown token), so the web app can skip refetching unchanged feeds on app open.
+The same responses carry a strong ETag built from these versions (`"<epoch>.<feed>.<version>.<anon|vN>[.<variant>]"`);
+`If-None-Match` gets a bodiless 304 from memory. CORS allows `If-None-Match` and exposes `ETag`. A restart changes
+the epoch, so a version from before a restart never matches.
+
+### Usage meter (`perf/usageMeter.ts`, `GET /v1/admin/db-usage`)
+
+Month-to-date (UTC calendar month, as Neon resets): awake minutes, queries, wakes, minutes per day, top causes, the
+last 20 wakes, and `estCuHours = awake hours × 0.25 CU × 1.1`. **The 1.1 is a calibration factor**: on 2026-12-06 the
+Neon console showed 13.41 CU-h since Dec 1 where the app clock gave ~12.2 — Neon also bills start-up / suspend
+overhead the app can't see. It remains an estimate: queries from outside the API (psql, the Neon console's SQL editor)
+are not counted. `projectedCuHours` = the average of a linear projection on the month so far and the last 7 days'
+rate applied to the rest of the month. The meter persists in the boot snapshot and, hourly while the database is
+awake anyway, in the `db_usage` row of `JobLease` (no new table); the newer copy wins at boot. When the projection
+passes 70 % of the 100 CU-h cap, admins get one push per month (Hebrew / English, NotificationLog dedupe
+`db_usage:<YYYY-MM>:70`, opens `/admin/?card=db-usage`).
 
 **Quiet hours** (`DB_QUIET_HOURS=02-07`, Israel time) still slow every job to at most once per 30 minutes at night
 and skip the image back-fill.
 
 ## Knobs
 
-| Env var           | Default | What                                                                                                                |
-| ----------------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
-| `DB_POOL_SIZE`    | `5`     | Prisma `connection_limit` (unless set in `DATABASE_URL`)                                                            |
-| `DB_QUIET_HOURS`  | `02-07` | Israel-time hours when jobs run at most every 30 min; `off` = no quiet hours (nothing keeps Neon awake at any hour) |
-| `PREWARM_ENABLED` | `true`  | Recompute live hot data every 30 s while a fixture is live                                                          |
-| `LOG_LEVEL`       | `info`  | Request logging costs ~0.1 ms/request — measured, not worth turning off                                             |
+| Env var                      | Default          | What                                                                                                                |
+| ---------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `DB_POOL_SIZE`               | `5`              | Prisma `connection_limit` (unless set in `DATABASE_URL`)                                                            |
+| `DB_QUIET_HOURS`             | `02-07`          | Israel-time hours when jobs run at most every 30 min; `off` = no quiet hours (nothing keeps Neon awake at any hour) |
+| `PREWARM_ENABLED`            | `true`           | Recompute live hot data every 30 s while a fixture is live                                                          |
+| `BOOT_SNAPSHOT`              | `on`             | Encrypted boot snapshot in the media bucket (only with `MEDIA_STORE=s3`); `off` = warm up from the database         |
+| `WRITE_BEHIND_FLUSH_MINUTES` | `5`              | Longest a like / vote / pref toggle waits in memory while the database sleeps (= the crash-loss window), 1–60       |
+| `RENDER_GIT_COMMIT`          | (Render sets it) | Code version: job memos in the boot snapshot are reused only by the same version                                    |
+| `LOG_LEVEL`                  | `info`           | Request logging costs ~0.1 ms/request — measured, not worth turning off                                             |
 
-In code: `HOT_POLICY` (TTLs, `perf/hotData.ts`), `CACHE_CONTROL` (`perf/http.ts`), `SESSION_CACHE_TTL_MS`
-(`auth/session.ts`), rate limits (`DEFAULT_RATE_LIMIT`, `app.ts`), `BROTLI_QUALITY` / `COMPRESS_THRESHOLD_BYTES`
+In code: `HOT_POLICY` (TTLs, `perf/hotData.ts`), `CACHE_CONTROL` (`perf/http.ts`), `SESSION_CACHE_MAX` /
+`SESSION_REVERIFY_MS` (`auth/session.ts`), `DRIFT_TTL_MS` / `BOOT_OVERLAP_MS` (`perf/drift.ts`), `NEON_CALIBRATION`
+(`perf/usageMeter.ts`), rate limits (`DEFAULT_RATE_LIMIT`, `app.ts`), `BROTLI_QUALITY` / `COMPRESS_THRESHOLD_BYTES`
 (`perf/hotCache.ts`).
 
 ## Running the load test

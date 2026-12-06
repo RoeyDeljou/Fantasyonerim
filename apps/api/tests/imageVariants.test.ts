@@ -371,6 +371,7 @@ describe('backfill job', () => {
     expect(await app.jobs.run('image_variants', { force: false })).toBe('ok');
     expect(await pending()).toBe(1);
     clock.advance(6 * 3_600_000); // 09:30
+    app.db.record(); // the back-fill's checks ride a moment the database is awake anyway
     expect(await app.jobs.run('image_variants')).toBe('ok');
     expect(await pending()).toBe(0);
   });

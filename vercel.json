@@ -11,6 +11,10 @@
       "destination": "/404.html"
     },
     {
+      "source": "/media/snapshots/:path*",
+      "destination": "/404.html"
+    },
+    {
       "source": "/media/:path*",
       "destination": "https://f003.backblazeb2.com/file/fantasyonerim-media/:path*"
     },

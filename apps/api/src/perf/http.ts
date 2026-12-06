@@ -73,17 +73,40 @@ export async function sendHot(
   cacheControl: string,
   /** Extra request headers the response varies by (e.g. `authorization`). */
   vary: readonly string[] = [],
+  /** A versioned ETag (perf/versions.ts) instead of the body hash; read BEFORE the body was loaded. */
+  etag: string = body.etag,
 ): Promise<FastifyReply> {
   reply
-    .header('etag', body.etag)
+    .header('etag', etag)
     .header('cache-control', cacheControl)
     .header('vary', ['accept-encoding', ...vary].join(', '));
-  if (etagMatches(request.headers['if-none-match'], body.etag)) return reply.code(304).send();
+  if (etagMatches(request.headers['if-none-match'], etag)) return reply.code(304).send();
   const encoding = body.compressible ? negotiateEncoding(request.headers['accept-encoding']) : 'identity';
   const payload = await body.encoded(encoding);
   reply.header('content-type', 'application/json; charset=utf-8');
   if (encoding !== 'identity') reply.header('content-encoding', encoding);
   return reply.send(payload);
+}
+
+/**
+ * Answers 304 from a versioned ETag alone (perf/versions.ts): when If-None-Match carries the current version, the
+ * client already has the current body — no load, no database, no body. Returns true when it replied.
+ */
+export function notModified(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  etag: string,
+  cacheControl: string,
+  vary: readonly string[] = [],
+): boolean {
+  if (!etagMatches(request.headers['if-none-match'], etag)) return false;
+  reply
+    .header('etag', etag)
+    .header('cache-control', cacheControl)
+    .header('vary', ['accept-encoding', ...vary].join(', '))
+    .code(304)
+    .send();
+  return true;
 }
 
 /**

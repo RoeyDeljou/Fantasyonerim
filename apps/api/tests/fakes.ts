@@ -59,6 +59,10 @@ export class MemoryMediaStore implements MediaStore {
     this.deleted.push(key);
     this.objects.delete(key);
   }
+
+  async get(key: string): Promise<Uint8Array | null> {
+    return this.objects.get(key)?.bytes ?? null;
+  }
 }
 
 /** fetch for media downloads: URL → bytes with a content type; anything else 404s. */

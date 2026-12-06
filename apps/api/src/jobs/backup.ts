@@ -33,6 +33,8 @@ export const BACKUP_CHECK_EVERY_MS = 5 * MINUTE;
 export const BACKUP_DAILY_MAX_PLAIN_BYTES = 16 * 1024 * 1024;
 /** After a failed backup (e.g. the bucket unreachable) the next attempt waits this long. */
 export const BACKUP_RETRY_MS = 2 * HOUR;
+/** Even with nothing written (as far as this app knows), a check runs at least this often. */
+export const BACKUP_MAX_SKIP_DAYS = 7;
 const BACKUP_CONTENT_TYPE = 'application/octet-stream';
 
 const StoredBackupSchema = z.object({
@@ -69,6 +71,11 @@ export const BackupStateSchema = z.object({
   backups: z.array(StoredBackupSchema).default([]),
   /** The last failed attempt (cleared by the next success). */
   failure: z.object({ at: z.string(), error: z.string() }).nullable().default(null),
+  /**
+   * The app's write generation (perf/dbActivity.ts: mutating statements, bookkeeping excluded) when the last check
+   * started. Unchanged since → nothing was written: no check at all (no database) until BACKUP_MAX_SKIP_DAYS.
+   */
+  generation: z.object({ epoch: z.string(), gen: z.number() }).nullable().default(null),
 });
 export type BackupState = z.infer<typeof BackupStateSchema>;
 
@@ -117,6 +124,16 @@ export const dbBackupJob: Job = {
     if (state.checkedDay !== null && daysBetween(state.checkedDay, day) < every) {
       return { run: false, summary: `checked ${state.checkedDay}` };
     }
+    const generation = ctx.app.db.writeGeneration;
+    if (
+      state.generation !== null &&
+      state.generation.epoch === generation.epoch &&
+      state.generation.gen === generation.gen &&
+      state.checkedDay !== null &&
+      daysBetween(state.checkedDay, day) < BACKUP_MAX_SKIP_DAYS
+    ) {
+      return { run: false, summary: `nothing written since the check of ${state.checkedDay}` };
+    }
     if (state.failure !== null && ctx.now.getTime() - Date.parse(state.failure.at) < BACKUP_RETRY_MS) {
       return { run: false, summary: `failed at ${state.failure.at}; retried later` };
     }
@@ -149,6 +166,8 @@ export const dbBackupJob: Job = {
 
 async function backup(ctx: JobRunContext, state: BackupState): Promise<JobOutcome> {
   const { app } = ctx;
+  // Taken before the export: a write made while it runs moves the generation, so the next day checks again.
+  const generation = app.db.writeGeneration;
   const { day } = israelDay(ctx.now);
   const started = Date.now();
   const dump = await dumpDatabase(app.prisma, { now: ctx.now, previousSignature: state.signature });
@@ -158,6 +177,7 @@ async function backup(ctx: JobRunContext, state: BackupState): Promise<JobOutcom
       checkedDay: day,
       lastCheck: { at: ctx.now.toISOString(), result: 'unchanged' },
       failure: null,
+      generation,
     };
     return {
       summary: `unchanged since ${state.last?.at ?? 'the last backup'} (${dump.rows} rows): skipped`,
@@ -204,6 +224,7 @@ async function backup(ctx: JobRunContext, state: BackupState): Promise<JobOutcom
     lastCheck: { at: ctx.now.toISOString(), result: 'backup' },
     backups: kept.sort((a, b) => a.at.localeCompare(b.at)),
     failure: null,
+    generation,
   };
   // The object key goes to the (private) server log too: with the database lost, it is how to find the file.
   ctx.log.info({ key, bytes: file.length, plainBytes: dump.plainBytes, rows }, 'db backup stored');
