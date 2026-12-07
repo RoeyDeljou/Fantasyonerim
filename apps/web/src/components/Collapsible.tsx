@@ -7,6 +7,8 @@ import { readCardOpen, writeCardOpen } from '@/lib/localState';
 import { ChevronDownIcon, InfoIcon, RefreshIcon } from './icons';
 import type { Messages } from '@/i18n';
 import { cx, errorMessage } from './ui';
+import { useSection } from '@/i18n/section';
+import { adminUi } from '@/i18n/sections/adminUi';
 
 export type SummaryTone = 'neutral' | 'success' | 'warning' | 'live' | 'primary';
 
@@ -75,6 +77,7 @@ export function Collapsible({
   testId?: string;
   children: ReactNode;
 }) {
+  const au = useSection(adminUi);
   const uid = useId();
   const headerId = `${uid}-h`;
   const panelId = `${uid}-p`;
@@ -85,8 +88,7 @@ export function Collapsible({
   if (defaultOpen && !latched) setLatched(true);
   const open = chosen ?? latched;
   const Heading = level === 3 ? 'h3' : 'h2';
-  const { t } = useI18n();
-  const shownSummary = error ? t.adminUi.loadFailed : summary;
+  const shownSummary = error ? au.loadFailed : summary;
   const shownTone: SummaryTone = error || (saveError && !open) ? 'live' : tone;
   const hasSummary = shownSummary !== undefined && shownSummary !== null && shownSummary !== '';
   const toggle = () => {
@@ -172,7 +174,7 @@ export function Collapsible({
 
 /** A small "more info" disclosure for helper text that would otherwise be a wall of text. */
 export function MoreInfo({ children, className }: { children: ReactNode; className?: string }) {
-  const { t } = useI18n();
+  const au = useSection(adminUi);
   const id = useId();
   const [open, setOpen] = useState(false);
   return (
@@ -185,7 +187,7 @@ export function MoreInfo({ children, className }: { children: ReactNode; classNa
         className="-ms-2 inline-flex min-h-11 items-center gap-1.5 self-start rounded-lg px-2 text-sm font-semibold text-primary hover:bg-surface-2"
       >
         <InfoIcon size={16} className="shrink-0" />
-        {open ? t.adminUi.lessInfo : t.adminUi.moreInfo}
+        {open ? au.lessInfo : au.moreInfo}
       </button>
       <div id={id} hidden={!open} className="text-sm leading-relaxed text-muted">
         {children}

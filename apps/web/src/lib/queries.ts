@@ -28,8 +28,11 @@ import type {
   Player,
   UpdateMeBody,
   NewsFilter,
+  NewsFilters,
   NewsItemId,
   NewsPage,
+  PublicConfig,
+  Stories,
   NotificationPrefs,
   Comment,
   CommentId,
@@ -45,7 +48,7 @@ import type { InfiniteData, QueryClient as QC } from '@tanstack/react-query';
 import { api, isApiError, isBannedError } from './api';
 import { PERSIST_MAX_AGE } from './persist';
 import { isGuest } from './guest';
-import { dueIn, lastFetchAt } from './jitter';
+import { MIN_POLL_DELAY_MS, dueIn, lastFetchAt } from './jitter';
 import {
   LIVE_POLL_MS,
   anyLive,
@@ -57,6 +60,7 @@ import {
   type LiveWindow,
 } from './livePoll';
 import { userAway } from './resume';
+import { VERSIONS_KEY, VERSIONS_STALE_MS, changedToken, firstPage, versionedFetch } from './versions';
 
 export { LIVE_POLL_MS, anyLive };
 export type { LivePoll, LiveWindow };
@@ -130,7 +134,6 @@ export const COMMUNITY_HEAD_POLL_MS = 2 * 60_000;
 export const NEWS_PAGE_SIZE = 15;
 /** "New posts" check while the News tab is visible. */
 export const NEWS_HEAD_POLL_MS = 5 * 60_000;
-export const STORIES_POLL_MS = 10 * 60_000;
 
 /**
  * A sleeping API (free hosting tier) takes up to ~60 s to wake: network errors and proxy 5xx keep retrying with
@@ -165,6 +168,7 @@ const PERSISTED_PREFIXES: readonly (readonly string[])[] = [
   ['news', 'stories'],
   ['news', 'filters'],
   ['community', 'feed'],
+  ['feed-seen'],
 ];
 
 export function makeQueryClient(): QueryClient {
@@ -189,12 +193,44 @@ export function makeQueryClient(): QueryClient {
 // Query options shared by the hooks below and the tab prefetcher (lib/prefetch.ts), so a prefetched entry is
 // exactly the one the screen reads.
 
+/**
+ * Version-gated (lib/versions.ts): a cached copy is current until GET /v1/versions says otherwise, so it never goes
+ * stale by time — the versions check (app open / resume / polls) invalidates it when its token moves.
+ */
+const GATED_STALE = Infinity;
+
 export const configQuery = () =>
   queryOptions({
     queryKey: qk.config,
-    queryFn: ({ signal }) => api.config({ signal }),
-    staleTime: 5 * 60_000,
+    queryFn: (ctx) =>
+      versionedFetch(ctx, 'config', ctx.client.getQueryData<PublicConfig>(qk.config), (c) =>
+        api.ifChanged.config({ ...c, signal: ctx.signal }),
+      ),
+    staleTime: GATED_STALE,
   });
+
+/** The feed version tokens (lib/versions.ts): memory-only on the API, one tiny request. */
+export const versionsQuery = () =>
+  queryOptions({
+    queryKey: VERSIONS_KEY,
+    queryFn: ({ signal }) => api.versions({ signal }),
+    staleTime: VERSIONS_STALE_MS,
+    gcTime: Infinity,
+  });
+
+/**
+ * Observes the versions: fetched on mount and on every app open / resume (focus), and every `pollMs` while the
+ * screen asking for it is mounted, in the foreground and the user around — the screens' old feed polls, now one
+ * small request for every feed at once.
+ */
+export function useVersions(pollMs: number | false = false) {
+  return useQuery({
+    ...versionsQuery(),
+    refetchInterval: pollMs === false ? false : backgroundPoll(pollMs),
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
+  });
+}
 
 export const bootstrapQuery = () =>
   queryOptions({
@@ -241,36 +277,80 @@ export const liveLeagueQuery = () =>
     staleTime: 15_000,
   });
 
+/** News feeds (All + each chip): version-gated on their first page; later pages are plain cursor reads. */
 export const newsFeedQuery = (filter: NewsFilter | null) =>
   infiniteQueryOptions({
     queryKey: qk.newsFeed(filter),
-    queryFn: ({ pageParam, signal }) => api.news(pageParam, NEWS_PAGE_SIZE, { signal }, filter),
+    queryFn: (ctx) =>
+      ctx.pageParam === undefined
+        ? versionedFetch(
+            ctx,
+            'news',
+            firstPage(ctx.client.getQueryData<InfiniteData<NewsPage>>(ctx.queryKey)),
+            (c) => api.ifChanged.news(NEWS_PAGE_SIZE, filter, { ...c, signal: ctx.signal }),
+          )
+        : api.news(ctx.pageParam, NEWS_PAGE_SIZE, { signal: ctx.signal }, filter),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last: NewsPage) => last.nextCursor ?? undefined,
-    staleTime: 60_000,
+    staleTime: GATED_STALE,
   });
 
+/** Milliseconds until the first story expires (0 = one already has), or null when none does. */
+export function storiesExpireIn(data: Stories | undefined, now: number): number | null {
+  let first = Infinity;
+  for (const s of data?.items ?? []) {
+    const at = s.expiresAt === null ? NaN : Date.parse(s.expiresAt);
+    if (Number.isFinite(at)) first = Math.min(first, at);
+  }
+  return first === Infinity ? null : Math.max(0, first - now);
+}
+
+/**
+ * Stories: version-gated like the feed, and also stale once the first one expired — an expiry is the one change
+ * no version token can announce.
+ */
 export const storiesQuery = () =>
-  queryOptions({ queryKey: qk.stories, queryFn: ({ signal }) => api.stories({ signal }), staleTime: 60_000 });
+  queryOptions({
+    queryKey: qk.stories,
+    queryFn: (ctx) =>
+      versionedFetch(ctx, 'news', ctx.client.getQueryData<Stories>(qk.stories), (c) =>
+        api.ifChanged.stories({ ...c, signal: ctx.signal }),
+      ),
+    staleTime: (q) => (storiesExpireIn(q.state.data, Date.now()) === 0 ? 0 : GATED_STALE),
+  });
 
 export const newsFiltersQuery = () =>
   queryOptions({
     queryKey: qk.newsFilters,
-    queryFn: ({ signal }) => api.newsFilters({ signal }),
-    staleTime: 5 * 60_000,
+    queryFn: (ctx) =>
+      versionedFetch(ctx, 'news', ctx.client.getQueryData<NewsFilters>(qk.newsFilters), (c) =>
+        api.ifChanged.newsFilters({ ...c, signal: ctx.signal }),
+      ),
+    staleTime: GATED_STALE,
   });
 
+/**
+ * The Community feed head (`authorId` null) is version-gated on its first page; one author's posts (Profile → My
+ * posts) aren't covered by a version and keep a plain staleTime.
+ */
 export const communityFeedQuery = (authorId: UserId | null) =>
   infiniteQueryOptions({
     queryKey: qk.communityFeed(authorId),
-    queryFn: ({ pageParam, signal }) =>
-      api.community.posts(
-        { cursor: pageParam, limit: COMMUNITY_PAGE_SIZE, authorId: authorId ?? undefined },
-        { signal },
-      ),
+    queryFn: (ctx) =>
+      ctx.pageParam === undefined && authorId === null
+        ? versionedFetch(
+            ctx,
+            'community',
+            firstPage(ctx.client.getQueryData<InfiniteData<CommunityPage>>(ctx.queryKey)),
+            (c) => api.ifChanged.communityHead(COMMUNITY_PAGE_SIZE, { ...c, signal: ctx.signal }),
+          )
+        : api.community.posts(
+            { cursor: ctx.pageParam, limit: COMMUNITY_PAGE_SIZE, authorId: authorId ?? undefined },
+            { signal: ctx.signal },
+          ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last: CommunityPage) => last.nextCursor ?? undefined,
-    staleTime: 30_000,
+    staleTime: authorId === null ? GATED_STALE : 30_000,
   });
 
 export function useConfig() {
@@ -498,16 +578,20 @@ export function useNewsFeed(filter: NewsFilter | null = null) {
   return useInfiniteQuery(newsFeedQuery(filter));
 }
 
-/** Light poll of the first page (paused while hidden) — compared with the feed to offer "new posts". */
+/**
+ * The newest items, compared with the feed to offer "new posts". Polls only the versions (every
+ * NEWS_HEAD_POLL_MS while the screen is up, paused when hidden / away): the head itself is fetched once per new
+ * news token, and only while the feed shown is older than it (`enabled` = the feed has loaded and isn't fetching).
+ */
 export function useNewsHead(enabled: boolean, filter: NewsFilter | null = null) {
+  const qc = useQueryClient();
+  useVersions(NEWS_HEAD_POLL_MS);
+  const token = changedToken(qc, qk.newsFeed(filter), 'news');
   return useQuery({
-    queryKey: qk.newsHead(filter),
+    queryKey: [...qk.newsHead(filter), token ?? 'current'],
     queryFn: ({ signal }) => api.news(undefined, 5, { signal }, filter),
-    enabled,
-    refetchInterval: backgroundPoll(NEWS_HEAD_POLL_MS),
-    refetchIntervalInBackground: false,
-    refetchOnWindowFocus: true,
-    staleTime: 0,
+    enabled: enabled && token !== null,
+    staleTime: Infinity,
   });
 }
 
@@ -516,10 +600,14 @@ export function useNewsFilters() {
   return useQuery(newsFiltersQuery());
 }
 
+/** Re-read when the first story expires (while the screen is up); new stories come with the news version. */
 export function useStories() {
   return useQuery({
     ...storiesQuery(),
-    refetchInterval: backgroundPoll(STORIES_POLL_MS),
+    refetchInterval: (q) => {
+      const ms = storiesExpireIn(q.state.data, Date.now());
+      return ms === null || ms > 24 * 60 * 60_000 ? false : Math.max(ms + 1_000, MIN_POLL_DELAY_MS);
+    },
     refetchIntervalInBackground: false,
   });
 }
@@ -591,16 +679,16 @@ export function useCommunityFeed(authorId: UserId | null = null, enabled = true)
   return useInfiniteQuery(enabled ? o : { ...o, queryFn: skipToken });
 }
 
-/** Light poll of the newest posts (paused while hidden) — compared with the feed to offer "new posts". */
+/** The newest posts, compared with the feed to offer "new posts": like `useNewsHead`, gated on the versions. */
 export function useCommunityHead(enabled: boolean) {
+  const qc = useQueryClient();
+  useVersions(COMMUNITY_HEAD_POLL_MS);
+  const token = changedToken(qc, qk.communityFeed(null), 'community');
   return useQuery({
-    queryKey: qk.communityHead,
+    queryKey: [...qk.communityHead, token ?? 'current'],
     queryFn: ({ signal }) => api.community.posts({ limit: 5 }, { signal }),
-    enabled,
-    refetchInterval: backgroundPoll(COMMUNITY_HEAD_POLL_MS),
-    refetchIntervalInBackground: false,
-    refetchOnWindowFocus: true,
-    staleTime: 0,
+    enabled: enabled && token !== null,
+    staleTime: Infinity,
   });
 }
 

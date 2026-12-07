@@ -20,6 +20,8 @@ import { EmailField, parseEmail } from '@/components/EmailField';
 import { openExternal } from '@/lib/external';
 import { readSignUpDraft, saveSignUpDraft } from '@/lib/guest';
 import { Button, Card, InlineError, Spinner, TextField, errorMessage } from '@/components/ui';
+import { useSection } from '@/i18n/section';
+import { invites } from '@/i18n/sections/invites';
 
 type Step = 'welcome' | 'form' | 'preview' | 'conflict' | 'signin' | 'redeem';
 
@@ -27,6 +29,7 @@ const isTeamIdText = (raw: string) =>
   /^\d+$/.test(raw.trim()) && FplEntryIdSchema.safeParse(raw.trim()).success;
 
 export function OnboardingScreen() {
+  const inv = useSection(invites);
   const { t, f, locale } = useI18n();
   const router = useRouter();
   const { status, signIn, continueAsGuest } = useSession();
@@ -92,7 +95,7 @@ export function OnboardingScreen() {
       invite.clear();
       await signIn(auth);
       if (auth.user.role === 'admin') {
-        flash(fmt(t.invites.welcome, { name: auth.user.name }));
+        flash(fmt(inv.welcome, { name: auth.user.name }));
         router.replace(ROUTES.admin);
       } else router.replace(ROUTES.home);
     },
@@ -522,7 +525,7 @@ function useInvite(): InviteApi {
 
 function InviteBanner({ invite }: { invite: InviteApi }) {
   const { t } = useI18n();
-  const v = t.invites;
+  const v = useSection(invites);
   if (invite.state === 'checking')
     return (
       <p
@@ -579,7 +582,7 @@ function InviteBanner({ invite }: { invite: InviteApi }) {
 /** Already signed in on this device and opened an invite → upgrade this account (POST /v1/me/admin-invite). */
 function RedeemStep({ invite }: { invite: InviteApi }) {
   const { t } = useI18n();
-  const v = t.invites;
+  const v = useSection(invites);
   const router = useRouter();
   const me = useMe();
   const redeem = useRedeemInvite();

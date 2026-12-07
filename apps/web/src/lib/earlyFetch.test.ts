@@ -228,6 +228,57 @@ describe('warm start and CDN paths', () => {
     expect(stale.calls.map((c) => c.url)).toContain(`${API}/v1/me`);
   });
 
+  it('a warm start whose feeds carry their version record asks /v1/versions instead of the cached feeds', () => {
+    const q = (queryKey: unknown[]) => ({ queryKey, state: {} });
+    const cache = (queries: unknown[]) =>
+      JSON.stringify({ buster: 'b1', timestamp: 1, clientState: { mutations: [], queries } });
+    const warm = fakeBrowser('/news/', {
+      'fant.token': TOKEN,
+      'fant.news.filter': 'shorts',
+      'fant.queryCache': cache([
+        q(['me']),
+        q(['news', 'feed', 'shorts']),
+        q(['news', 'stories']),
+        q(['feed-seen']),
+      ]),
+    });
+    new Function(EARLY_FETCH_SCRIPT)();
+    // Filters were not cached: still fetched early; the cached feed and stories are not.
+    expect(warm.calls.map((c) => c.url.replace(API, ''))).toEqual(['/v1/news/filters', '/v1/versions']);
+    vi.unstubAllGlobals();
+
+    // Without the record (a cache written before versions existed) nothing changes.
+    const old = fakeBrowser('/community/', {
+      'fant.token': TOKEN,
+      'fant.queryCache': cache([q(['me']), q(['community', 'feed', 'all'])]),
+    });
+    new Function(EARLY_FETCH_SCRIPT)();
+    expect(old.calls.map((c) => c.url.replace(API, ''))).toEqual([`/v1/community/posts?limit=20`]);
+  });
+
+  it('the conditional feed requests use the very paths the early script starts', async () => {
+    const { NEWS_PAGE_SIZE, COMMUNITY_PAGE_SIZE } = await import('./queries');
+    const { calls } = fakeBrowser('/news/', { 'fant.token': TOKEN });
+    const { api } = await import('./api');
+    const c = { etag: null, fresh: false };
+    await api.ifChanged.news(NEWS_PAGE_SIZE, null, c).catch(() => undefined);
+    await api.ifChanged.news(NEWS_PAGE_SIZE, 'shorts', c).catch(() => undefined);
+    await api.ifChanged.communityHead(COMMUNITY_PAGE_SIZE, c).catch(() => undefined);
+    await api.ifChanged.stories(c).catch(() => undefined);
+    await api.ifChanged.newsFilters(c).catch(() => undefined);
+    await api.ifChanged.config(c).catch(() => undefined);
+    await api.versions().catch(() => undefined);
+    const requested = calls.map((x) => x.url.replace(API, ''));
+    for (const p of [
+      ...earlyPaths('/news/', null),
+      ...earlyPaths('/news/', 'shorts'),
+      ...earlyPaths('/community/', null),
+      '/v1/config',
+      '/v1/versions',
+    ].filter((p) => p !== '/v1/me'))
+      expect(requested).toContain(p);
+  });
+
   it('off the Vercel build, config and bootstrap go to the API (with the token, as before)', async () => {
     const { calls } = fakeBrowser('/live/', { 'fant.token': TOKEN });
     const { api } = await import('./api');

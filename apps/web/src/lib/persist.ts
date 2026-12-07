@@ -29,6 +29,7 @@ import {
   SeasonCaptainsSchema,
   StoriesSchema,
 } from '@fant/shared';
+import { SeenMapSchema } from './versions';
 
 /**
  * "Open the app → see content now." The API sleeps when idle (a cold start takes up to a minute), so the last
@@ -86,6 +87,8 @@ function kindOf(key: QueryKey): Kind | null {
     return { schema: NewsPageSchema, infinite: true };
   if (a === 'community' && b === 'feed' && c === 'all')
     return { schema: CommunityPageSchema, infinite: true };
+  // The version tokens + ETags the feeds above were fetched under (lib/versions.ts): saved in the same write.
+  if (a === 'feed-seen' && key.length === 1) return { schema: SeenMapSchema };
   return null;
 }
 

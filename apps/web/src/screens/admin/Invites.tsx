@@ -11,14 +11,18 @@ import { BottomSheet } from '@/components/BottomSheet';
 import { RelativeTime } from '@/components/news/parts';
 import { CheckIcon, CopyIcon, InfoIcon, PlusIcon, ShareIcon } from '@/components/icons';
 import { Badge, Button, InlineError, Skeleton, Spinner, TextField, errorMessage } from '@/components/ui';
+import { useSection } from '@/i18n/section';
+import { invites as invitesCopy } from '@/i18n/sections/invites';
+import { adminUi } from '@/i18n/sections/adminUi';
 
 /**
  * Admin → Admins: one-time invite links (the hosts create their own account and are admins from the start).
  * The link is shown exactly once, in the sheet right after creating it.
  */
 export function InvitesCard() {
+  const au = useSection(adminUi);
   const { t } = useI18n();
-  const v = t.invites;
+  const v = useSection(invitesCopy);
   const create = useCreateInvite();
   const [label, setLabel] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -49,11 +53,7 @@ export function InvitesCard() {
       title={v.title}
       tone={invites.isError ? 'live' : pending > 0 ? 'primary' : 'neutral'}
       summary={
-        invites.data
-          ? pending > 0
-            ? plural(pending, t.adminUi.pendingOne, t.adminUi.pending)
-            : t.adminUi.nonePending
-          : undefined
+        invites.data ? (pending > 0 ? plural(pending, au.pendingOne, au.pending) : au.nonePending) : undefined
       }
       error={loadProblem(t, invites)}
       saveError={saveProblem(t, create)}
@@ -105,7 +105,7 @@ async function copyText(value: string): Promise<void> {
 
 function CreatedSheet({ created, onDone }: { created: AdminInviteCreated; onDone(): void }) {
   const { t } = useI18n();
-  const v = t.invites;
+  const v = useSection(invitesCopy);
   const [copied, setCopied] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
@@ -169,7 +169,7 @@ function CreatedSheet({ created, onDone }: { created: AdminInviteCreated; onDone
   );
 }
 
-function statusChip(v: ReturnType<typeof useI18n>['t']['invites'], inv: AdminInvite) {
+function statusChip(v: Readonly<Record<keyof typeof invitesCopy.he, string>>, inv: AdminInvite) {
   switch (inv.status) {
     case 'pending':
       return <Badge tone="primary">{v.status_pending}</Badge>;
@@ -189,8 +189,7 @@ function statusChip(v: ReturnType<typeof useI18n>['t']['invites'], inv: AdminInv
 }
 
 function InviteList() {
-  const { t } = useI18n();
-  const v = t.invites;
+  const v = useSection(invitesCopy);
   const invites = useAdminInvites(true);
   if (invites.isPending) return <Skeleton className="h-20" />;
   if (invites.isError) return null; // shown by the card header (also while collapsed)
@@ -212,7 +211,7 @@ function InviteList() {
 
 function InviteRow({ invite }: { invite: AdminInvite }) {
   const { t, f } = useI18n();
-  const v = t.invites;
+  const v = useSection(invitesCopy);
   const revoke = useRevokeInvite();
   const [confirm, setConfirm] = useState(false);
   return (

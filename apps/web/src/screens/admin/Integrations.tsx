@@ -51,6 +51,7 @@ import {
   cx,
   errorMessage,
 } from '@/components/ui';
+import { adminUi } from '@/i18n/sections/adminUi';
 
 type I = IntegrationsCopy;
 
@@ -201,6 +202,7 @@ const STATUS_TONE: Record<Status, SummaryTone> = {
 };
 
 function IntegrationCard({ status: s }: { status: IntegrationStatus }) {
+  const au = useSection(adminUi);
   const { t } = useI18n();
   const it = useSection(integrations);
   const status = statusOf(s);
@@ -249,7 +251,7 @@ function IntegrationCard({ status: s }: { status: IntegrationStatus }) {
         tone={paidOff ? 'warning' : STATUS_TONE[status]}
         summary={
           paidOff ? (
-            t.adminUi.paid
+            au.paid
           ) : status === 'active' && s.lastRunAt ? (
             <RelativeTime iso={s.lastRunAt} />
           ) : (
@@ -283,7 +285,7 @@ function IntegrationCard({ status: s }: { status: IntegrationStatus }) {
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            <Num value={s.itemsImported} /> {t.adminUi.items}
+            <Num value={s.itemsImported} /> {au.items}
           </span>
         </p>
         {status === 'error' && (
@@ -673,6 +675,7 @@ function InstagramConnect({ status: s }: { status: IntegrationStatus }) {
 // ---------- tools ----------
 
 function AdminPushCard() {
+  const au = useSection(adminUi);
   const { t } = useI18n();
   const it = useSection(integrations);
   const push = useAdminPush();
@@ -701,7 +704,7 @@ function AdminPushCard() {
         level={3}
         icon={<SendIcon size={18} />}
         title={it.pushTitle}
-        summary={t.adminUi.toEveryone}
+        summary={au.toEveryone}
         info={it.pushNote}
         saveError={push.isError ? apiText(t, push.error) : null}
       >
@@ -846,6 +849,7 @@ function PushHealth() {
 }
 
 function ManualPostCard() {
+  const au = useSection(adminUi);
   const { t } = useI18n();
   const it = useSection(integrations);
   const post = usePostNews();
@@ -907,7 +911,7 @@ function ManualPostCard() {
         level={3}
         icon={<MegaphoneIcon size={18} />}
         title={it.manualTitle}
-        summary={t.adminUi.fallback}
+        summary={au.fallback}
         info={it.manualNote}
         saveError={post.isError ? apiText(t, post.error) : null}
       >

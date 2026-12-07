@@ -19,8 +19,9 @@
 // league via the API, then only the profile-photo journeys; E2E_AVATAR_SHOTS=<dir> saves their phone screenshots),
 // E2E_ONLY_ALFIE=1 (register, set the league via the API, then only the "Ask Alfie" assistant journeys;
 // E2E_ALFIE_SHOTS=<dir> saves their screenshots), E2E_ONLY_OUTAGE=1 (register, then only the database-outage journeys;
-// E2E_OUTAGE_SHOTS=<dir> saves their phone screenshots). The tab-bar check also runs in Playwright
-// WebKit when its browser is installed (skipped with a log line otherwise).
+// E2E_OUTAGE_SHOTS=<dir> saves their phone screenshots), E2E_ONLY_VERSIONS=1 (register, then only the "download only
+// when changed" + admin database-usage journeys; E2E_DBUSAGE_SHOTS=<dir> saves the usage card in he/en × light/dark).
+// The tab-bar check also runs in Playwright WebKit when its browser is installed (skipped with a log line otherwise).
 import { spawn, spawnSync } from 'node:child_process';
 import { createECDH, randomBytes } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
@@ -163,6 +164,7 @@ async function injectYouTube(ctx) {
       if (r.request().method() !== 'GET' || params.get('cursor')) return r.continue();
       const filter = params.get('filter');
       const res = await r.fetch();
+      if (res.status() === 304) return r.fulfill({ response: res }); // conditional GET: the app keeps its copy
       const body = await res.json();
       const items = body.items.map((i) =>
         i.id === EP.both.id ? { ...i, links: { ...i.links, youtube: YT.episodeUrl } } : i,
@@ -189,6 +191,7 @@ async function injectYouTube(ctx) {
     (u) => u.origin === API && u.pathname === '/v1/news/filters',
     async (r) => {
       const res = await r.fetch();
+      if (res.status() === 304) return r.fulfill({ response: res }); // conditional GET: the app keeps its copy
       const body = await res.json();
       const have = new Set([...body.filters, 'shorts', 'videos']);
       const order = ['episodes', 'shorts', 'videos', 'instagram', 'x', 'updates'];
@@ -670,6 +673,7 @@ async function joinLeagueRoutes(ctx, position) {
     (u) => u.origin === API && u.pathname === '/v1/config',
     async (r) => {
       const res = await r.fetch();
+      if (res.status() === 304) return r.fulfill({ response: res }); // conditional GET: the app keeps its copy
       await r.fulfill({ response: res, json: { ...(await res.json()), leagueJoin: LEAGUE_JOIN } });
     },
   );
@@ -761,6 +765,12 @@ async function journeys(browser) {
 
   if (process.env.E2E_ONLY_OUTAGE) {
     await outageJourneys(browser, page);
+    await user.close();
+    return;
+  }
+
+  if (process.env.E2E_ONLY_VERSIONS) {
+    await versionsJourneys(browser, page);
     await user.close();
     return;
   }
@@ -2484,6 +2494,7 @@ async function journeys(browser) {
     const card = fan2.locator('[data-testid=thread] [data-testid=post-card]');
     await card.getByTestId('content-menu').click();
     const sheet = fan2.locator('dialog[open]');
+    await sheet.getByRole('button', { name: 'דיווח' }).waitFor(); // the sheet is its own chunk: it is up
     assert((await sheet.getByRole('button', { name: 'מחיקה' }).count()) === 0, 'no delete on others’ posts');
     await sheet.getByRole('button', { name: 'דיווח' }).click();
     await sheet.getByLabel('ספאם או פרסומת').check();
@@ -2710,6 +2721,20 @@ async function journeys(browser) {
       (await text.inputValue()).startsWith('⚽ גול! [שחקן]'),
       `template text: ${await text.inputValue()}`,
     );
+    // The selection is made on the next animation frame: wait for it rather than racing it.
+    await text
+      .evaluate(
+        (el) =>
+          new Promise((resolve) => {
+            const until = Date.now() + 2_000;
+            const tick = () =>
+              el.value.slice(el.selectionStart, el.selectionEnd) !== '' || Date.now() > until
+                ? resolve(null)
+                : globalThis.requestAnimationFrame(tick);
+            tick();
+          }),
+      )
+      .catch(() => {});
     const selected = await text.evaluate((el) => el.value.slice(el.selectionStart, el.selectionEnd));
     assert(selected === '[שחקן]', `the first placeholder is selected, got "${selected}"`);
     await admin.keyboard.type('סלאח');
@@ -3075,6 +3100,7 @@ async function journeys(browser) {
     // Not offered on your own content.
     const own = feedCard(page, 'צילום מסך של ההעברות e2e');
     await own.getByTestId('content-menu').click();
+    await page.locator('dialog[open]').getByRole('button', { name: 'מחיקה' }).waitFor(); // the sheet is up
     assert(
       (await page.locator('dialog[open] [data-testid=block-user]').count()) === 0,
       'no block on own post',
@@ -3464,6 +3490,8 @@ async function journeys(browser) {
 
   await alfieJourneys(browser, page);
 
+  await versionsJourneys(browser, page);
+
   await updateJourneys(user);
 
   await adminCtx.close();
@@ -3471,6 +3499,326 @@ async function journeys(browser) {
 }
 
 // ---------- profile photos (components/ProfilePhoto.tsx, UserAvatar in AppShell.tsx, lib/avatarApi.ts) ----------
+
+// ---------- download only when changed (lib/versions.ts) ----------
+
+/** The feeds GET /v1/versions gates: none of them may be downloaded while their version is unchanged. */
+const GATED_PATHS = ['/v1/news', '/v1/news/stories', '/v1/news/filters', '/v1/config', '/v1/community/posts'];
+
+/** Records every API GET of a page: path, query, the If-None-Match it carried, and the answer's status. */
+function recordApi(p) {
+  const log = [];
+  p.on('request', (r) => {
+    const u = new URL(r.url());
+    if (u.origin !== API || r.method() !== 'GET') return;
+    const entry = {
+      path: u.pathname,
+      search: u.search,
+      inm: r.headers()['if-none-match'] ?? null,
+      status: null,
+    };
+    log.push(entry);
+    r.response()
+      .then((res) => {
+        entry.status = res?.status() ?? null;
+      })
+      .catch(() => {});
+  });
+  return log;
+}
+
+/** The device cache holds these copies, each recorded with a known version token (lib/versions.ts SEEN_KEY). */
+async function seenPersisted(p, keys) {
+  await p.waitForFunction(
+    (want) => {
+      try {
+        const qs = JSON.parse(globalThis.localStorage.getItem('fant.queryCache') ?? 'null')?.clientState
+          ?.queries;
+        if (!qs) return false;
+        const seen =
+          qs.find((q) => q.queryKey.length === 1 && q.queryKey[0] === 'feed-seen')?.state.data ?? {};
+        return want.every(
+          (k) => qs.some((q) => JSON.stringify(q.queryKey) === k) && seen[k] && seen[k].v !== null,
+        );
+      } catch {
+        return false;
+      }
+    },
+    keys,
+    { timeout: 15_000 },
+  );
+}
+
+async function adminApiToken() {
+  const login = await globalThis.fetch(`${API}/v1/auth/admin-login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(ADMIN),
+  });
+  assert(login.ok, `admin login: ${login.status}`);
+  return (await login.json()).token;
+}
+
+async function versionsJourneys(browser, userPage) {
+  const token = await userPage.evaluate(() => globalThis.localStorage.getItem('fant.token'));
+  const ctx = await newContext(browser);
+  await ctx.addInitScript((tok) => {
+    if (!globalThis.localStorage.getItem('fant.token')) globalThis.localStorage.setItem('fant.token', tok);
+  }, token);
+  const p = await ctx.newPage();
+  watch(p, 'versions');
+  const reqs = recordApi(p);
+  const gated = () => reqs.filter((r) => GATED_PATHS.includes(r.path));
+  const versionsDone = () => reqs.some((r) => r.path === '/v1/versions' && r.status === 200);
+
+  await step(
+    'versions: a reopened app with unchanged versions downloads no feed (one /v1/versions)',
+    async () => {
+      await p.goto(`${WEB}/news/`);
+      await booted(p);
+      await p.locator('[data-testid=news-card]').first().waitFor();
+      // The first load records each feed with the token it was fetched under, saved with the feed itself.
+      // (The Community feed is warmed too: the idle prefetch of the neighbouring tab, lib/prefetch.ts.)
+      await seenPersisted(p, [
+        '["news","feed"]',
+        '["news","stories"]',
+        '["news","filters"]',
+        '["config"]',
+        '["community","feed","all"]',
+      ]);
+      const firstLoad = gated().length;
+      assert(
+        gated().filter((r) => r.inm !== null).length === 0,
+        `first load: no re-check of what it just fetched: ${JSON.stringify(gated())}`,
+      );
+      reqs.length = 0;
+      await p.reload();
+      await booted(p);
+      await p.locator('[data-testid=news-card]').first().waitFor();
+      await waitUntil(versionsDone, 'GET /v1/versions after the reopen');
+      await sleep(2_500); // anything it would refetch has started by now
+      assert(gated().length === 0, `feeds downloaded again: ${JSON.stringify(gated())}`);
+      log(`  first load: ${firstLoad} feed requests; reopen: ${reqs.length} API GETs, 0 feed requests`);
+      // Resume (app switcher → back) with nothing new: still only the versions check.
+      reqs.length = 0;
+      await sleep(5_500); // the versions answer is reused for 5 s (a burst of open + focus = one request)
+      await resume(p);
+      await waitUntil(versionsDone, 'GET /v1/versions after the resume');
+      await sleep(1_500);
+      assert(gated().length === 0, `feeds downloaded on resume: ${JSON.stringify(gated())}`);
+    },
+  );
+
+  let adminToken = null;
+  let itemId = null;
+  const title = 'e2e גרסאות: עדכון חדש';
+  await step(
+    'versions: a new item bumps the news version → the resumed app refetches and shows it',
+    async () => {
+      adminToken = await adminApiToken();
+      const res = await globalThis.fetch(`${API}/v1/admin/news`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ title, text: 'פורסם כדי לבדוק שגרסה חדשה מורידה את הפיד' }),
+      });
+      assert(res.ok, `admin news: ${res.status}`);
+      itemId = (await res.json()).id;
+      reqs.length = 0;
+      await sleep(5_500);
+      await resume(p);
+      await p
+        .locator('[data-testid=news-card]')
+        .filter({ hasText: title })
+        .first()
+        .waitFor({ timeout: 15_000 });
+      const feed = reqs.find((r) => r.path === '/v1/news' && r.search.startsWith('?limit=15'));
+      assert(feed, `the feed was refetched: ${JSON.stringify(reqs)}`);
+      assert(feed.inm !== null, 'the refetch is a conditional GET (If-None-Match: the stored ETag)');
+      assert(feed.status === 200, `new content → 200, got ${feed.status}`);
+      // The Community feed's version didn't move: not downloaded. (Config may be: the API bumps its version on every
+      // admin write, even when the config itself is unchanged — but only ever as a conditional GET.)
+      assert(!reqs.some((r) => r.path === '/v1/community/posts'), 'community is unchanged: not downloaded');
+      for (const r of reqs.filter((x) => GATED_PATHS.includes(x.path)))
+        assert(r.inm !== null, `refetches are conditional: ${JSON.stringify(r)}`);
+      await noHorizontalScroll(p, 'news after a version change');
+    },
+  );
+
+  await step('versions: a refresh with nothing new is a bodiless 304 and keeps the feed', async () => {
+    // Let the app catch up with the API's current news version first: the API bumps it again as each news key is
+    // first re-read after a change (reported to the backend), and a refetch under an older token is a 200.
+    const current = async () =>
+      (
+        await (
+          await globalThis.fetch(`${API}/v1/versions`, { headers: { authorization: `Bearer ${token}` } })
+        ).json()
+      ).news;
+    const held = () =>
+      p.evaluate(() => {
+        const qs = JSON.parse(globalThis.localStorage.getItem('fant.queryCache') ?? 'null')?.clientState
+          ?.queries;
+        return qs?.find((q) => q.queryKey[0] === 'feed-seen')?.state.data?.['["news","feed"]']?.v ?? null;
+      });
+    for (let i = 0; i < 4 && (await held()) !== (await current()); i++) {
+      await sleep(5_500);
+      await resume(p);
+      await sleep(2_500);
+    }
+    assert((await held()) === (await current()), 'the app holds the current news version');
+    reqs.length = 0;
+    await p.getByTestId('refresh-button').click();
+    await waitUntil(
+      () => reqs.some((r) => r.path === '/v1/news' && r.search.startsWith('?limit=15') && r.status !== null),
+      'the feed revalidation',
+    );
+    const feed = reqs.find((r) => r.path === '/v1/news' && r.search.startsWith('?limit=15'));
+    assert(feed.inm !== null && feed.status === 304, `revalidated with 304: ${JSON.stringify(feed)}`);
+    await p.locator('[data-testid=news-card]').filter({ hasText: title }).first().waitFor();
+  });
+
+  if (itemId && adminToken)
+    await globalThis.fetch(`${API}/v1/admin/news/${encodeURIComponent(itemId)}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+  await ctx.close();
+
+  await step(
+    'admin: the database usage card renders, and ?card=db-usage opens, scrolls to and focuses it',
+    async () => {
+      adminToken ??= await adminApiToken();
+      const shots = process.env.E2E_DBUSAGE_SHOTS;
+      for (const [locale, theme] of [
+        ['he', 'light'],
+        ['he', 'dark'],
+        ['en', 'light'],
+        ['en', 'dark'],
+      ]) {
+        const actx = await newContext(browser, { colorScheme: theme });
+        await actx.addInitScript(
+          ([tok, loc, th]) => {
+            globalThis.localStorage.setItem('fant.token', tok);
+            globalThis.localStorage.setItem('fant.locale', loc);
+            globalThis.localStorage.setItem('fant.theme', th);
+          },
+          [adminToken, locale, theme],
+        );
+        const warn = theme === 'dark'; // the dark runs use a month whose projection is above 70 %
+        if (warn)
+          await actx.route(
+            (u) => u.origin === API && u.pathname === '/v1/admin/db-usage',
+            async (r) => {
+              if (r.request().method() !== 'GET') return r.continue();
+              const res = await r.fetch();
+              const body = await res.json();
+              const days = Array.from({ length: 6 }, (_, i) => ({
+                date: `${body.month}-0${i + 1}`,
+                awakeMinutes: [190, 240, 75, 310, 120, 260][i],
+              }));
+              await r.fulfill({
+                response: res,
+                json: {
+                  ...body,
+                  awakeMinutes: 1195,
+                  queries: 15668,
+                  wakes: 31,
+                  estCuHours: 21.9,
+                  percent: 21.9,
+                  projectedCuHours: 84.2,
+                  projectedPercent: 84.2,
+                  days,
+                  topCauses: [
+                    { cause: 'job:live_alerts', minutes: 410 },
+                    { cause: 'GET /v1/me', minutes: 220 },
+                    { cause: 'PUT /v1/community/posts/:id/like', minutes: 95 },
+                  ],
+                  lastWakes: [
+                    { at: new Date(Date.now() - 3_600_000).toISOString(), cause: 'job:podcast' },
+                    { at: new Date(Date.now() - 7_200_000).toISOString(), cause: 'boot' },
+                  ],
+                },
+              });
+            },
+          );
+        const a = await actx.newPage();
+        watch(a, `db-usage ${locale}/${theme}`);
+        const calls = recordApi(a);
+        await a.goto(`${WEB}/admin/?card=db-usage`);
+        const card = a.locator('[data-testid=admin-card][data-card="db-usage"][data-open=true]');
+        await card.waitFor({ timeout: 15_000 });
+        await card.getByTestId('db-usage-used').waitFor();
+        const used = await card.getByTestId('db-usage-used').innerText();
+        assert(/CU-hours/.test(used), `used line: ${used}`);
+        assert((await card.locator('[role=progressbar]').count()) === 1, 'one progress bar');
+        assert(
+          calls.some((c) => c.path === '/v1/admin/db-usage' && c.status === 200),
+          'GET /v1/admin/db-usage',
+        );
+        const state = await a.evaluate(() => {
+          const el = document.querySelector('[data-card="db-usage"]');
+          const r = el.getBoundingClientRect();
+          return {
+            focused: !!document.activeElement?.closest('[data-card="db-usage"]'),
+            top: r.top,
+            vh: globalThis.innerHeight,
+            highlight: el.parentElement?.getAttribute('data-highlight'),
+            dir: document.documentElement.dir,
+          };
+        });
+        assert(state.focused, 'the deep link focuses the card');
+        assert(state.top >= -1 && state.top < state.vh / 2, `scrolled into view (top ${state.top})`);
+        assert(state.highlight === 'true', 'highlighted');
+        assert(state.dir === (locale === 'he' ? 'rtl' : 'ltr'), `dir ${state.dir}`);
+        const proj = card.getByTestId('db-usage-projection');
+        assert((await proj.getAttribute('data-warn')) === (warn ? 'true' : 'false'), `warn=${warn}`);
+        if (warn) {
+          assert((await card.getByTestId('db-usage-days').locator('li').count()) === 6, 'per-day bars');
+          assert(
+            (await card.getByTestId('db-usage-causes').innerText()).includes('job:live_alerts'),
+            'top causes listed',
+          );
+          const color = await proj.evaluate((el) => getComputedStyle(el).color);
+          const ink = await a.evaluate(() => getComputedStyle(document.body).color);
+          assert(color !== ink, 'the projection above 70 % is in the warning colour');
+        }
+        await noHorizontalScroll(a, `db-usage card ${locale}/${theme}`);
+        if (shots) {
+          await a.waitForFunction(
+            () => getComputedStyle(document.getElementById('boot-splash')).visibility === 'hidden',
+            null,
+            { timeout: 15_000 },
+          ); // the launch splash is gone
+          await card.scrollIntoViewIfNeeded();
+          await a.screenshot({ path: `${shots}/db-usage-${locale}-${theme}.png` });
+          await card.screenshot({ path: `${shots}/db-usage-card-${locale}-${theme}.png` });
+        }
+        await actx.close();
+      }
+    },
+  );
+
+  await step(
+    'admin: a fan opening /admin/?card=db-usage gets no usage card and no usage request',
+    async () => {
+      const fctx = await newContext(browser);
+      await fctx.addInitScript((tok) => globalThis.localStorage.setItem('fant.token', tok), token);
+      const f = await fctx.newPage();
+      watch(f, 'db-usage fan');
+      const calls = recordApi(f);
+      await f.goto(`${WEB}/admin/?card=db-usage`);
+      await f.waitForURL('**/admin/login/?denied=1');
+      await sleep(1_000);
+      assert((await f.locator('[data-card="db-usage"]').count()) === 0, 'no usage card for a fan');
+      assert(!calls.some((c) => c.path === '/v1/admin/db-usage'), 'no usage request for a fan');
+      // And the API refuses a fan anyway.
+      const direct = await globalThis.fetch(`${API}/v1/admin/db-usage`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      assert(direct.status === 403, `fan → 403, got ${direct.status}`);
+      await fctx.close();
+    },
+  );
+}
 
 async function avatarJourneys(browser, userPage) {
   const token = await userPage.evaluate(() => globalThis.localStorage.getItem('fant.token'));
@@ -3609,6 +3957,7 @@ async function avatarJourneys(browser, userPage) {
       await ctx.route(feed, async (r) => {
         if (r.request().method() !== 'GET') return r.continue();
         const res = await r.fetch();
+        if (res.status() === 304) return r.fulfill({ response: res }); // conditional GET: the app keeps its copy
         const body = await res.json();
         const base = body.items.find((i) => i.text === POST) ?? body.items[0];
         const admin = (id, text, avatarUrl) => ({
@@ -3631,6 +3980,14 @@ async function avatarJourneys(browser, userPage) {
           ? body.items
           : [admin('photo', PHOTO, adminSrc), admin('nophoto', NOPHOTO, null), ...body.items];
         await r.fulfill({ response: res, json: { ...body, items } });
+      });
+      // The cached feed is current (its version token didn't move), so it would never be downloaded again:
+      // start from an empty cache so the injected posts arrive. Cleared before the app boots (once), so a pagehide
+      // flush of the page being left can't write it back.
+      await p.addInitScript(() => {
+        if (globalThis.sessionStorage.getItem('e2e.adminPostsCleared')) return;
+        globalThis.sessionStorage.setItem('e2e.adminPostsCleared', '1');
+        globalThis.localStorage.removeItem('fant.queryCache');
       });
       await p.goto(`${WEB}/community/`);
       const withPhoto = p.locator('[data-testid=post-card]', { hasText: PHOTO });
@@ -4101,31 +4458,44 @@ async function updateJourneys(ctx) {
     },
   );
 
-  await step('reopening the app refetches News (focus wiring covers iOS resume)', async () => {
-    const p = await ctx.newPage();
-    watch(p, 'resume');
-    await p.clock.install();
-    const feedCalls = [];
-    p.on('request', (r) => {
-      const u = new URL(r.url());
-      if (u.origin === API && u.pathname === '/v1/news' && u.searchParams.get('limit') === '15') {
-        feedCalls.push(Date.now());
-      }
-    });
-    await p.goto(`${WEB}/news/`);
-    await p.locator('[data-testid=news-card]').first().waitFor();
-    const initial = feedCalls.length;
-    assert(initial >= 1, 'feed loaded');
-    await setVisibility(p, 'hidden');
-    await p.clock.fastForward('03:00'); // away for a few minutes: the cached feed is stale now
-    await sleep(500);
-    assert(feedCalls.length === initial, 'no refetch while hidden');
-    await setVisibility(p, 'visible');
-    const until = Date.now() + 5_000;
-    while (feedCalls.length === initial && Date.now() < until) await sleep(100);
-    assert(feedCalls.length > initial, 'News refetched within seconds of reopening');
-    await p.close();
-  });
+  await step(
+    'reopening the app checks /v1/versions (focus wiring covers iOS resume); News only if it changed',
+    async () => {
+      const p = await ctx.newPage();
+      watch(p, 'resume');
+      await p.clock.install();
+      const feedCalls = [];
+      const versionCalls = [];
+      p.on('request', (r) => {
+        const u = new URL(r.url());
+        if (u.origin !== API) return;
+        if (u.pathname === '/v1/versions') versionCalls.push(Date.now());
+        if (u.pathname === '/v1/news' && u.searchParams.get('limit') === '15') {
+          feedCalls.push(r.headers()['if-none-match'] ?? null);
+        }
+      });
+      await p.goto(`${WEB}/news/`);
+      await p.locator('[data-testid=news-card]').first().waitFor();
+      const initial = feedCalls.length;
+      assert(initial >= 1 || versionCalls.length >= 1, 'feed (or its version check) loaded');
+      await sleep(1_000); // the first load's own version check settles
+      const feedBefore = feedCalls.length;
+      const versionsBefore = versionCalls.length;
+      await setVisibility(p, 'hidden');
+      await p.clock.fastForward('03:00'); // away for a few minutes
+      await sleep(500);
+      assert(versionCalls.length === versionsBefore, 'no check while hidden');
+      await setVisibility(p, 'visible');
+      const until = Date.now() + 5_000;
+      while (versionCalls.length === versionsBefore && Date.now() < until) await sleep(100);
+      assert(versionCalls.length > versionsBefore, 'versions checked within seconds of reopening');
+      await sleep(1_000);
+      // The feed is downloaded again only when its version moved, and then as a conditional GET (a 304 keeps it).
+      for (const etag of feedCalls.slice(feedBefore))
+        assert(etag !== null, 'a News refetch on resume is conditional');
+      await p.close();
+    },
+  );
 
   deploy.from = null;
   deploy.to = null;
@@ -4301,6 +4671,7 @@ async function roundupContext(browser, token, mocks, { locale = 'he', theme = 'l
     async (r) => {
       if (r.request().method() === 'OPTIONS') return r.continue();
       const res = await r.fetch();
+      if (res.status() === 304) return r.fulfill({ response: res }); // conditional GET: the app keeps its copy
       const body = await res.json();
       await r.fulfill({
         response: res,
@@ -5632,6 +6003,12 @@ async function voteJourneys(browser, userPage) {
       assert((await p.getByRole('option').count()) === 8, 'top 8 suggestions for an empty query');
       const opt = (id) => p.locator(`[role=option][data-player="${id}"]`);
       await input.fill('hojlund');
+      // The list filters on the next render: wait for it rather than reading it in the same tick.
+      await p
+        .waitForFunction(() => document.querySelectorAll('[role=option]').length === 1, null, {
+          timeout: 5_000,
+        })
+        .catch(() => undefined);
       assert((await p.getByRole('option').count()) === 1, 'Højlund found from "hojlund"');
       assert(
         (await opt(9001).getByTestId('cv-opponent').textContent()) === `מול ${teamName(T[1])} (בית)`,
@@ -6531,6 +6908,7 @@ async function alfieContext(
     (u) => u.origin === API && u.pathname === '/v1/config',
     async (r) => {
       const res = await r.fetch();
+      if (res.status() === 304) return r.fulfill({ response: res }); // conditional GET: the app keeps its copy
       const body = await res.json();
       await r.fulfill({
         response: res,
@@ -6827,8 +7205,9 @@ async function alfieJourneys(browser, userPage) {
       await panel.waitFor({ state: 'detached' }).catch(() => undefined);
       await p.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'alfie-launcher');
       assert(!(await p.locator('dialog[open]').count()), 'closed');
-      // Keyboard: Enter opens, Escape closes, focus back on the launcher.
-      await p.keyboard.press('Enter');
+      // Keyboard: Enter opens, Escape closes, focus back on the launcher. Pressed on the launcher itself: a key sent
+      // to the page right after the closing panel's iframe gave focus back can land nowhere (seen as a rare flake).
+      await launcher(p).press('Enter');
       await panel.waitFor();
       await p.keyboard.press('Escape');
       await p.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'alfie-launcher');

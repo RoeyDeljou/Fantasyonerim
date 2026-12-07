@@ -9,6 +9,8 @@ import { useChangePassword } from '@/lib/adminQueries';
 import { EyeIcon, EyeOffIcon, KeyIcon } from '@/components/icons';
 import { Collapsible, MoreInfo } from '@/components/Collapsible';
 import { Button, InlineError, Skeleton, Spinner, Toast, cx, errorMessage } from '@/components/ui';
+import { useSection } from '@/i18n/section';
+import { adminAccount } from '@/i18n/sections/adminAccount';
 
 /** Mirrors `ChangePasswordBodySchema` (packages/shared/src/broadcast.ts). */
 const NEW_MIN = 10;
@@ -20,7 +22,7 @@ type Field = 'current' | 'next' | 'confirm';
 
 export function AccountView() {
   const { t } = useI18n();
-  const a = t.account;
+  const a = useSection(adminAccount);
   const me = useMe();
   const change = useChangePassword();
   const [current, setCurrent] = useState('');
@@ -169,7 +171,7 @@ function PasswordField({
   error?: string | undefined;
   onValue(v: string): void;
 }) {
-  const { t } = useI18n();
+  const a = useSection(adminAccount);
   const id = useId();
   const hintId = `${id}-hint`;
   const [shown, setShown] = useState(false);
@@ -199,7 +201,7 @@ function PasswordField({
         <button
           type="button"
           onClick={() => setShown((s) => !s)}
-          aria-label={shown ? t.account.hide : t.account.show}
+          aria-label={shown ? a.hide : a.show}
           aria-pressed={shown}
           aria-controls={id}
           className="absolute inset-y-0 end-0 flex w-12 items-center justify-center rounded-e-xl text-muted hover:text-ink"

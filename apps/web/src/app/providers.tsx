@@ -9,7 +9,8 @@ import { ThemeProvider } from '@/lib/theme';
 import { SessionProvider, useSession } from '@/lib/session';
 import { resyncPush, shareWithWorker } from '@/lib/push';
 import { onResume } from '@/lib/resume';
-import { makeQueryClient, qk, useMe } from '@/lib/queries';
+import { makeQueryClient, qk, useMe, useVersions } from '@/lib/queries';
+import { feedOf, wireVersions } from '@/lib/versions';
 import { usePathname } from 'next/navigation';
 import { lazyWhenOpen } from '@/components/lazy';
 import { scheduleMeRevalidation } from '@/lib/meRevalidate';
@@ -38,7 +39,9 @@ export function Providers({ children }: { children: ReactNode }) {
     startUpdateWatcher();
     const offFlush = wirePersistFlush(queryClient, onHidden); // the device copy is current when the app goes away
     const offLastGood = wireLastGood(queryClient);
+    const offVersions = wireVersions(queryClient); // download a feed only when its version moved
     return () => {
+      offVersions();
       offWarmUp();
       offFlush();
       offLastGood();
@@ -52,13 +55,17 @@ export function Providers({ children }: { children: ReactNode }) {
       client={queryClient}
       persistOptions={persistOptions}
       // Restored data is shown at once but never trusted as fresh: everything that came from the device is
-      // revalidated (on mount for inactive queries), whatever its staleTime says.
+      // revalidated (on mount for inactive queries), whatever its staleTime says. Except the version-gated feeds
+      // (lib/versions.ts): GET /v1/versions decides which of them changed, so an unchanged app downloads nothing.
       onSuccess={() => {
         seedLastGood(queryClient); // a deploy emptied the cache: the last good `me` / config (DB outage safety)
         // `me` is the exception: revalidated off the critical path (lib/meRevalidate.ts).
         void queryClient.invalidateQueries({
           predicate: (q) =>
-            isPersistedKey(q.queryKey) && !(q.queryKey.length === 1 && q.queryKey[0] === 'me'),
+            isPersistedKey(q.queryKey) &&
+            feedOf(q.queryKey) === null &&
+            q.queryKey[0] !== 'feed-seen' &&
+            !(q.queryKey.length === 1 && q.queryKey[0] === 'me'),
         });
         if (queryClient.getQueryData(qk.me) !== undefined) scheduleMeRevalidation(queryClient);
       }}
@@ -66,6 +73,7 @@ export function Providers({ children }: { children: ReactNode }) {
       <I18nProvider>
         <ThemeProvider>
           <SessionProvider>
+            <VersionsCheck />
             <PushSync />
             <EmailPromptGate />
             {children}
@@ -111,6 +119,12 @@ function BootSplashRelease() {
   }, [qc]);
 
   useEffect(() => update.current?.(), [restoring]);
+  return null;
+}
+
+/** One GET /v1/versions on app open and every resume (lib/versions.ts); the feed screens add their poll cadence. */
+function VersionsCheck() {
+  useVersions();
   return null;
 }
 

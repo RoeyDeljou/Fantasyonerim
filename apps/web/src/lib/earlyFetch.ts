@@ -10,6 +10,7 @@
  */
 import { MEDIA_LAYOUT, firstImageOf } from './images';
 import { CDN_JSON, CDN_PATHS } from './cdn';
+import { EARLY_KEY } from './earlyResponse';
 
 /**
  * A warm start (this build's persisted cache holds `me`) skips the early `/v1/me`: lib/meRevalidate.ts asks later.
@@ -22,8 +23,9 @@ import type { FirstImage } from './images';
 
 const API = (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000').replace(/\/+$/, '');
 
-export const EARLY_KEY = '__fantEarly';
-export const EARLY_MAX_AGE_MS = 15_000;
+// The adopting half lives in lib/earlyResponse.ts: lib/api.ts imports only that, so this module (the inline script
+// and the functions serialized into it) never ships in the client bundle — only the root layout inlines it.
+export { EARLY_KEY, EARLY_MAX_AGE_MS, takeEarlyResponse } from './earlyResponse';
 /**
  * The paths a tab reads first, given its pathname and the saved News filter chip. Serialized into the inline
  * script with `toString()`, so it must stay self-contained (literals only — the page sizes are NEWS_PAGE_SIZE and
@@ -46,6 +48,35 @@ export function earlyPaths(pathname: string, newsFilter: string | null): string[
     return [];
   }
   return paths;
+}
+
+/**
+ * A warm start (this build's persisted cache) whose feeds carry their version record (lib/versions.ts): the feeds
+ * already on the device are not downloaded again — the app asks GET /v1/versions first and refetches only what
+ * changed — so their early requests are replaced by one early `/v1/versions`. `pc` = the persisted cache's JSON
+ * (lib/persist.ts writes compact JSON: `"queryKey":["news","feed"]`). Serialized into the inline script: literals only.
+ */
+export function skipCached(paths: string[], pc: string): string[] {
+  if (pc.indexOf('"queryKey":["feed-seen"]') < 0) return paths;
+  const keys: Record<string, string> = {
+    '/v1/news/stories': '["news","stories"]',
+    '/v1/news/filters': '["news","filters"]',
+    '/v1/community/posts?limit=20': '["community","feed","all"]',
+    '/v1/config': '["config"]',
+  };
+  const out: string[] = [];
+  let skipped = false;
+  for (const p of paths) {
+    let k = keys[p] ?? null;
+    if (p.indexOf('/v1/news?') === 0) {
+      const m = /[?&]filter=([^&]+)/.exec(p);
+      k = m ? '["news","feed",' + JSON.stringify(decodeURIComponent(m[1] ?? '')) + ']' : '["news","feed"]';
+    }
+    if (k !== null && pc.indexOf('"queryKey":' + k) >= 0) skipped = true;
+    else out.push(p);
+  }
+  if (skipped) out.push('/v1/versions');
+  return out;
 }
 
 /**
@@ -97,7 +128,9 @@ if(/[?&]post=/.test(location.search))return;
 var paths=(${earlyPaths.toString()})(location.pathname,localStorage.getItem('fant.news.filter'));
 var pc=localStorage.getItem('${PERSIST_KEY}');
 var bid=document.documentElement.getAttribute('data-build');
-if(pc&&bid&&pc.indexOf('{"buster":'+JSON.stringify(bid))===0&&pc.indexOf('"queryKey":["me"]')>0)paths=paths.filter(function(p){return p!=='/v1/me'});
+var warm=pc&&bid&&pc.indexOf('{"buster":'+JSON.stringify(bid))===0;
+if(warm&&pc.indexOf('"queryKey":["me"]')>0)paths=paths.filter(function(p){return p!=='/v1/me'});
+if(warm)paths=(${skipCached.toString()})(paths,pc);
 var cdn=${JSON.stringify(CDN_JSON)}&&!(window.Capacitor&&window.Capacitor.isNativePlatform&&window.Capacitor.isNativePlatform());
 var CDN=${JSON.stringify(CDN_PATHS)};
 var e={};window.${EARLY_KEY}=e;
@@ -110,23 +143,3 @@ var l=document.createElement('link');l.rel='preload';l.as='image';l.href=img.src
 if(img.srcSet){l.setAttribute('imagesrcset',img.srcSet);l.setAttribute('imagesizes',img.sizes);}
 document.head.appendChild(l);}).catch(function(){});
 }catch(x){}})();`;
-
-interface EarlyEntry {
-  at: number;
-  token: string;
-  res: Promise<Response>;
-}
-
-/**
- * The response the inline script already requested for this exact path (`/v1/news?limit=15`) and token, at most
- * once; null when there is none (or it is stale) — the caller then fetches normally.
- */
-export function takeEarlyResponse(pathWithSearch: string, token: string | null): Promise<Response> | null {
-  if (typeof window === 'undefined' || !token) return null;
-  const all = (window as unknown as Record<string, Record<string, EarlyEntry> | undefined>)[EARLY_KEY];
-  const hit = all?.[pathWithSearch];
-  if (!all || !hit) return null;
-  delete all[pathWithSearch];
-  if (hit.token !== token || Date.now() - hit.at > EARLY_MAX_AGE_MS) return null;
-  return hit.res;
-}

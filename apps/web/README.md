@@ -25,6 +25,24 @@ public/             manifest.webmanifest, sw.js (offline shell + push), icons/, 
 e2e/run.mjs         Playwright end-to-end suite
 ```
 
+## Download only when changed (`src/lib/versions.ts`)
+
+New episodes, shorts and posts are events: the API bumps a memory-only version token per feed and answers
+`GET /v1/versions` without the database. The app keeps, next to each cached feed in the persisted query cache
+(`['feed-seen']`, saved in the same write as the feeds), the token it was fetched under and its ETag:
+
+- app open / resume (and the News 5-min / Community 2-min checks while those screens are up, paused when hidden or
+  away) ask `/v1/versions` only — an unchanged app makes that one small request and downloads no feed;
+- a feed whose token moved is refetched as a conditional GET (`If-None-Match`, 304 = keep the cached copy): at
+  once on open / resume, as the "new posts" pill during a poll (its head is fetched once per new token);
+- gated: the News feeds (All + chips), filter chips, stories (also refetched when the first one expires — no
+  token announces that), the Community feed head and `/v1/config`. Live data keeps `lib/livePoll.ts`;
+- a warm start's inline early fetch (`lib/earlyFetch.ts`) asks `/v1/versions` instead of the cached feeds;
+- `/v1/versions` failing (an older API, an outage) falls back to refetching as before.
+
+Admin → Settings → "Database usage" (`/admin/?card=db-usage`, lazy chunk `screens/admin/DbUsageCard.tsx`): the
+month's Neon estimate from `GET /v1/admin/db-usage`.
+
 ## Launch splash
 
 `src/app/bootSplash.ts`: logo, name, pulsing dots and the "App by Roey Deljou" credit, full screen, in the static HTML
@@ -39,8 +57,8 @@ back and writes `public/splash/*.png` — rerun it after changing the splash or 
 - **News** (`screens/News.tsx`, `components/news/*`): Instagram-profile-style header (logo + story ring:
   gradient = unseen stories, thin muted = all seen, none = no unexpired stories; seen ids in localStorage) →
   full-screen `StoryViewer` · push prompt card · deep-linked item (`/news/?item=<id>`, highlighted, not repeated)
-  · infinite feed (cursor, IntersectionObserver) with one card per source and a "new posts" pill (2-min poll
-  while visible). Admins get a "hide" action per card.
+  · infinite feed (cursor, IntersectionObserver) with one card per source and a "new posts" pill (the 5-min
+  versions check while visible, see "Download only when changed"). Admins get a "hide" action per card.
 - **No in-app audio** (owner decision — listens must count in Spotify/Apple creator stats): "Listen" opens the
   only available platform, the remembered one (Profile → Podcast app), or a chooser sheet. Every external link
   goes through `lib/external.ts` `openExternal()` so the Capacitor shell can swap in the App Launcher.
@@ -54,8 +72,8 @@ back and writes `public/splash/*.png` — rerun it after changing the splash or 
 ## Community (Phase 3)
 
 - **Feed** (`/community/`, `screens/Community.tsx`, `components/community/*`): composer entry → `ComposerSheet`,
-  infinite feed (cursor, IntersectionObserver), refetch on focus and a "new posts" pill (1-min head poll while
-  visible). `PostCard`: initials avatar (admins get the logo + "פנטזיונרים" badge), team name, relative time,
+  infinite feed (cursor, IntersectionObserver) and a "new posts" pill (the 2-min versions check while visible,
+  see "Download only when changed"); the "⋯" menu's sheet is its own chunk (`ContentMenuSheet`). `PostCard`: initials avatar (admins get the logo + "פנטזיונרים" badge), team name, relative time,
   linkified text (`dir="auto"`, LTR-isolated URLs), photo → full-screen zoomable `ImageViewer` (pinch / wheel /
   double-tap), shared team → compact `Pitch` (`compact` prop) → `SnapshotSheet` (per-player points from that GW's
   live data), optimistic like with a reduced-motion-safe pop, comment count → thread, "⋯" `ContentMenu`

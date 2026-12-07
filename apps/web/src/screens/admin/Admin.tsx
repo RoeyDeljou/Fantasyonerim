@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQueryParam } from '@/lib/useQueryParam';
 import { writeCardOpen } from '@/lib/localState';
@@ -84,6 +84,11 @@ import { ShareCaptainsSheet } from './ShareSheetLazy';
 import { adminCaptainVote } from '@/i18n/sections/adminCaptainVote';
 import { useSection } from '@/i18n/section';
 import { integrations } from '@/i18n/sections/integrations';
+import { invites } from '@/i18n/sections/invites';
+import { adminUi } from '@/i18n/sections/adminUi';
+
+/** The database usage meter (`/admin/?card=db-usage`): its own chunk, loaded by the admin console only. */
+const DbUsageCard = lazy(() => import('./DbUsageCard'));
 
 export function AdminScreen() {
   const { t } = useI18n();
@@ -165,6 +170,9 @@ function AdminViews() {
           <CommunityCaptainCard />
           <InvitesCard />
           <AdminsSection />
+          <Suspense fallback={<Skeleton className="h-14" />}>
+            <DbUsageCard />
+          </Suspense>
         </>
       ) : view === 'broadcast' ? (
         <BroadcastView />
@@ -292,6 +300,7 @@ function SaveRow({ label, pending, flash }: { label: string; pending: boolean; f
 }
 
 function LeagueCard({ server }: { server: AdminSettings }) {
+  const au = useSection(adminUi);
   const { t } = useI18n();
   const config = useConfig();
   const save = useSaveAdminSettings();
@@ -327,7 +336,7 @@ function LeagueCard({ server }: { server: AdminSettings }) {
         icon={<TableIcon width={18} height={18} />}
         title={t.admin.leagueSection}
         tone={league ? 'success' : 'warning'}
-        summary={league ? fmt(t.adminUi.league, { id: league.id }) : t.adminUi.notSet}
+        summary={league ? fmt(au.league, { id: league.id }) : au.notSet}
         defaultOpen={!league}
         saveError={saveProblem(t, save)}
       >
@@ -370,6 +379,7 @@ function LeagueCard({ server }: { server: AdminSettings }) {
 }
 
 function SocialsCard({ server }: { server: AdminSettings }) {
+  const au = useSection(adminUi);
   const { t } = useI18n();
   const save = useSaveAdminSettings();
   const [flash, triggerFlash] = useFlash();
@@ -410,7 +420,7 @@ function SocialsCard({ server }: { server: AdminSettings }) {
         icon={<GlobeIcon size={18} />}
         title={t.admin.socialsSection}
         tone={setCount > 0 ? 'success' : 'neutral'}
-        summary={fmt(t.adminUi.links, { n: setCount, total: SOCIAL_FIELDS.length })}
+        summary={fmt(au.links, { n: setCount, total: SOCIAL_FIELDS.length })}
         saveError={saveProblem(t, save)}
       >
         {SOCIAL_FIELDS.map(({ key, label }) => (
@@ -439,6 +449,7 @@ function SocialsCard({ server }: { server: AdminSettings }) {
 }
 
 function RemindersCard({ server }: { server: AdminSettings }) {
+  const au = useSection(adminUi);
   const { t } = useI18n();
   const save = useSaveAdminSettings();
   const [flash, triggerFlash] = useFlash();
@@ -464,9 +475,7 @@ function RemindersCard({ server }: { server: AdminSettings }) {
         icon={<ClockIcon width={18} height={18} />}
         title={t.admin.remindersSection}
         tone={savedCount > 0 ? 'success' : 'neutral'}
-        summary={
-          savedCount > 0 ? plural(savedCount, t.adminUi.reminderOne, t.adminUi.reminders) : t.adminUi.off
-        }
+        summary={savedCount > 0 ? plural(savedCount, au.reminderOne, au.reminders) : au.off}
         info={t.admin.remindersHelp}
         saveError={saveProblem(t, save)}
       >
@@ -671,6 +680,7 @@ function BattleForm({
   initialRows: BattleRowDraft[];
   isDefault: boolean;
 }) {
+  const au = useSection(adminUi);
   const { t } = useI18n();
   const av = useSection(adminCaptainVote);
   const save = useSaveAdminCaptainBattle();
@@ -759,11 +769,7 @@ function BattleForm({
         icon={<ShirtIcon size={18} />}
         title={t.admin.battleSection}
         tone={isDefault ? 'warning' : 'success'}
-        summary={
-          isDefault || initialEvent === null
-            ? t.adminUi.notSet
-            : fmt(t.adminUi.battleGw, { gw: initialEvent })
-        }
+        summary={isDefault || initialEvent === null ? au.notSet : fmt(au.battleGw, { gw: initialEvent })}
         defaultOpen={isDefault}
         saveError={saveProblem(t, save) ?? error}
       >
@@ -1026,6 +1032,8 @@ function LinkedEntryField({ value, onChange }: { value: string; onChange(v: stri
 // ---------- admin accounts ----------
 
 function AdminsSection() {
+  const inv = useSection(invites);
+  const au = useSection(adminUi);
   const { t } = useI18n();
   const admins = useAdmins(true);
   const create = useCreateAdmin();
@@ -1078,7 +1086,7 @@ function AdminsSection() {
                 @{a.username}
               </span>
             ) : (
-              <Badge tone="neutral">{t.invites.viaInvite}</Badge>
+              <Badge tone="neutral">{inv.viaInvite}</Badge>
             )}
           </li>
         ))}
@@ -1091,18 +1099,18 @@ function AdminsSection() {
       icon={<ShieldIcon size={18} />}
       title={t.admin.adminsSection}
       tone={admins.isError ? 'live' : 'neutral'}
-      summary={admins.data ? plural(admins.data.length, t.adminUi.adminOne, t.adminUi.admins) : undefined}
+      summary={admins.data ? plural(admins.data.length, au.adminOne, au.admins) : undefined}
       error={loadProblem(t, admins)}
       saveError={saveProblem(t, create)}
     >
       {list}
       <details className="group border-t border-line pt-1">
         <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm font-semibold text-muted [&::-webkit-details-marker]:hidden">
-          <span className="flex-1">{t.invites.passwordAdmins}</span>
+          <span className="flex-1">{inv.passwordAdmins}</span>
           <ChevronDownIcon size={18} className="transition-transform group-open:rotate-180" />
         </summary>
         <form onSubmit={submit} className="flex flex-col gap-3 pt-3" noValidate>
-          <MoreInfo>{t.invites.passwordAdminsHint}</MoreInfo>
+          <MoreInfo>{inv.passwordAdminsHint}</MoreInfo>
           <TextField label={t.admin.adminName} value={name} onChange={(e) => setName(e.target.value)} />
           <TextField
             label={t.admin.username}

@@ -84,20 +84,27 @@ describe('vercel.json: nothing blocks the FPL Lad widget', () => {
   });
 });
 
-/** The B2 media bucket also holds the API's encrypted database backups (`backups/`): never served through our site. */
-describe('vercel.json: /media/backups is blocked', () => {
-  it('rewrites /media/backups/* to the static not-found page, BEFORE the /media proxy (first match wins)', () => {
-    const sources = vercel.rewrites.map((r) => r.source);
-    const block = sources.indexOf('/media/backups/:path*');
-    const proxy = sources.indexOf('/media/:path*');
-    expect(block).toBeGreaterThanOrEqual(0);
-    expect(proxy).toBeGreaterThan(block);
-    // The static export writes the not-found page to out/404.html (trailingSlash also writes out/404/index.html).
-    expect(vercel.rewrites[block]?.destination).toBe('/404.html');
-  });
+/**
+ * The B2 media bucket also holds the API's encrypted database backups (`backups/`) and its encrypted boot snapshot
+ * (`snapshots/`, docs/PERFORMANCE.md "Boot snapshot"): never served through our site.
+ */
+describe('vercel.json: /media/backups and /media/snapshots are blocked', () => {
+  it.each(['/media/backups/:path*', '/media/snapshots/:path*'])(
+    'rewrites %s to the static not-found page, BEFORE the /media proxy (first match wins)',
+    (source) => {
+      const sources = vercel.rewrites.map((r) => r.source);
+      const block = sources.indexOf(source);
+      const proxy = sources.indexOf('/media/:path*');
+      expect(block).toBeGreaterThanOrEqual(0);
+      expect(proxy).toBeGreaterThan(block);
+      // The static export writes the not-found page to out/404.html (trailingSlash also writes out/404/index.html).
+      expect(vercel.rewrites[block]?.destination).toBe('/404.html');
+    },
+  );
   it('only uses source forms Vercel is proven to accept (plain :path* rewrites, the existing header forms)', () => {
     expect(vercel.rewrites.filter((r) => r.source.startsWith('/media')).map((r) => r.source)).toEqual([
       '/media/backups/:path*',
+      '/media/snapshots/:path*',
       '/media/:path*',
     ]);
     expect(vercel.headers.filter((h) => h.source.startsWith('/media')).map((h) => h.source)).toEqual([

@@ -163,7 +163,7 @@ function Feed() {
   const { t } = useI18n();
   const c = t.community;
   const feed = useCommunityFeed();
-  const head = useCommunityHead(feed.isSuccess);
+  const head = useCommunityHead(feed.isSuccess && !feed.isFetching);
   const sentinel = useRef<HTMLDivElement>(null);
 
   const items = useMemo(() => {
@@ -231,7 +231,7 @@ function Feed() {
             data-testid="new-posts"
             onClick={() => {
               scrollAppTo(0, 'smooth');
-              void feed.refetch().then(() => head.refetch());
+              void feed.refetch();
             }}
             className="pointer-events-auto inline-flex min-h-11 items-center gap-2 rounded-full bg-primary px-4 text-sm font-bold text-on-primary shadow-card"
           >

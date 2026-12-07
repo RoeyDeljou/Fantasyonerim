@@ -46,6 +46,7 @@ import {
   AdminInviteCreatedSchema,
   AdminInviteListSchema,
   AdminInvitePreviewSchema,
+  VersionsSchema,
 } from '@fant/shared';
 import type { CreateAdminBodySchema } from '@fant/shared';
 import type {
@@ -115,9 +116,10 @@ import type {
   AdminInviteCreated,
   AdminInvitePreview,
   CreateAdminInviteBody,
+  Versions,
 } from '@fant/shared';
 import { tokenStore } from './tokenStore';
-import { takeEarlyResponse } from './earlyFetch';
+import { takeEarlyResponse } from './earlyResponse';
 import { cdnUrl } from './cdn';
 import { noteDb } from './outage';
 
@@ -247,7 +249,23 @@ interface RequestOptions {
    * clear the token or run the sign-out handler.
    */
   credentialCheck?: boolean;
+  /**
+   * Conditional GET (lib/versions.ts): the ETag of the copy we already hold, sent as If-None-Match. Only
+   * `requestIfChanged` sends it (a bodiless 304 must never reach a parser).
+   */
+  etag?: string | null;
+  /**
+   * Revalidate instead of trusting a cached copy: no shared CDN copy (lib/cdn.ts — it may lag behind a version
+   * change) and `cache: 'no-cache'`, so a browser-cached response is revalidated with its own ETag, never reused as is.
+   */
+  fresh?: boolean;
 }
+
+/** `requestIfChanged`: the server answered 304 — the copy we hold (its `etag`) is current. */
+export const NOT_MODIFIED = 'not-modified' as const;
+export type Changed<T> = { data: T; etag: string | null } | typeof NOT_MODIFIED;
+/** What lib/versions.ts hands to a conditional fetch. */
+export type Conditional = Pick<RequestOptions, 'etag' | 'fresh'>;
 
 export async function request<T>(
   method: string,
@@ -255,6 +273,33 @@ export async function request<T>(
   parser: Parser<T>,
   opts: RequestOptions = {},
 ): Promise<T> {
+  const { res, token } = await send(method, path, { ...opts, etag: null });
+  return finish(res, token, path, parser, opts);
+}
+
+/**
+ * A conditional GET: sends If-None-Match with `opts.etag` (when given) and resolves to NOT_MODIFIED on a 304 —
+ * the caller keeps the copy it has. Otherwise the parsed body and the response's ETag (CORS exposes it).
+ */
+export async function requestIfChanged<T>(
+  path: string,
+  parser: Parser<T>,
+  opts: RequestOptions = {},
+): Promise<Changed<T>> {
+  const { res, token } = await send('GET', path, opts);
+  if (res.status === 304) {
+    if (DB_PATH.test(path)) noteDb(false);
+    return NOT_MODIFIED;
+  }
+  const data = await finish(res, token, path, parser, opts);
+  return { data, etag: res.headers.get('etag') };
+}
+
+async function send(
+  method: string,
+  path: string,
+  opts: RequestOptions,
+): Promise<{ res: Response; token: string | null }> {
   const url = new URL(API_BASE_URL + path);
   for (const [k, v] of Object.entries(opts.query ?? {})) {
     if (v !== undefined) url.searchParams.set(k, String(v));
@@ -262,10 +307,14 @@ export async function request<T>(
   const token = await tokenStore.get();
   const key = url.pathname + url.search;
   // Public JSON from the same-origin CDN on the Vercel web build (lib/cdn.ts) — shared, so never authenticated.
-  const cdn = method === 'GET' ? cdnUrl(key) : null;
+  const cdn = method === 'GET' && !opts.fresh ? cdnUrl(key) : null;
   const headers: Record<string, string> = { accept: 'application/json' };
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
   if (token && !cdn) headers.authorization = `Bearer ${token}`;
+  // Our own If-None-Match makes the browser bypass its HTTP cache for this request (Fetch spec), so a 304 reaches us.
+  if (opts.etag) headers['if-none-match'] = opts.etag;
+  // Never 'no-store': without our own ETag, 'no-cache' still lets the browser revalidate its copy (a bodiless 304).
+  const cache: RequestCache | undefined = opts.fresh && !opts.etag ? 'no-cache' : undefined;
 
   let res: Response | null = null;
   // Already requested by the inline <head> script while the bundle was downloading (lib/earlyFetch.ts)?
@@ -277,6 +326,7 @@ export async function request<T>(
       headers,
       body: opts.body === undefined ? null : JSON.stringify(opts.body),
       signal: opts.signal ?? null,
+      ...(cache ? { cache } : {}),
     });
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') throw e;
@@ -288,7 +338,9 @@ export async function request<T>(
   // the app's HTML), ask the API directly. Still unauthenticated: these paths are public.
   if (
     cdn &&
-    (res === null || !res.ok || !(res.headers.get('content-type') ?? '').includes('application/json'))
+    (res === null ||
+      (res.status !== 304 &&
+        (!res.ok || !(res.headers.get('content-type') ?? '').includes('application/json'))))
   ) {
     try {
       res = await fetch(url, { method, headers, signal: opts.signal ?? null });
@@ -298,7 +350,16 @@ export async function request<T>(
     }
   }
   if (res === null) throw new ApiRequestError('network', 0, 'network error');
+  return { res, token };
+}
 
+async function finish<T>(
+  res: Response,
+  token: string | null,
+  path: string,
+  parser: Parser<T>,
+  opts: RequestOptions,
+): Promise<T> {
   if (res.status === 204) return parser.parse(undefined);
 
   let json: unknown = undefined;
@@ -358,6 +419,26 @@ export type Signal = { signal?: AbortSignal | undefined };
 /** The typed REST client. One function per route in docs/API.md. */
 export const api = {
   config: (o: Signal = {}): Promise<PublicConfig> => request('GET', '/v1/config', PublicConfigSchema, o),
+  /** Memory-only version tokens of the feeds (lib/versions.ts): one tiny request instead of refetching each feed. */
+  versions: (o: Signal = {}): Promise<Versions> => request('GET', '/v1/versions', VersionsSchema, o),
+
+  /**
+   * The version-gated feeds (lib/versions.ts), as conditional GETs: `c.etag` = the ETag of the copy we hold, and a
+   * 304 resolves to NOT_MODIFIED. Same paths and queries as `config` / `news` / `newsFilters` / `stories` /
+   * `community.posts` (the feed head) — earlyFetch.test.ts relies on that.
+   */
+  ifChanged: {
+    config: (c: Conditional & Signal): Promise<Changed<PublicConfig>> =>
+      requestIfChanged('/v1/config', PublicConfigSchema, c),
+    news: (limit: number, filter: NewsFilter | null, c: Conditional & Signal): Promise<Changed<NewsPage>> =>
+      requestIfChanged('/v1/news', NewsPageSchema, { ...c, query: { limit, filter: filter ?? undefined } }),
+    newsFilters: (c: Conditional & Signal): Promise<Changed<NewsFilters>> =>
+      requestIfChanged('/v1/news/filters', NewsFiltersSchema, c),
+    stories: (c: Conditional & Signal): Promise<Changed<Stories>> =>
+      requestIfChanged('/v1/news/stories', StoriesSchema, c),
+    communityHead: (limit: number, c: Conditional & Signal): Promise<Changed<CommunityPage>> =>
+      requestIfChanged('/v1/community/posts', CommunityPageSchema, { ...c, query: { limit } }),
+  },
 
   register: (body: RegisterBody): Promise<AuthResponse> =>
     request('POST', '/v1/auth/register', AuthResponseSchema, { body }),

@@ -19,6 +19,7 @@ import { isEmailTaken } from '@/lib/api';
 import { useAdminRemoveAvatar } from '@/lib/avatarApi';
 import { useSection } from '@/i18n/section';
 import { profilePhoto } from '@/i18n/sections/profilePhoto';
+import { adminModeration } from '@/i18n/sections/adminModeration';
 import { EmailField, parseEmail } from '@/components/EmailField';
 import { BottomSheet } from '@/components/BottomSheet';
 import {
@@ -50,6 +51,7 @@ import {
   Toast,
   errorMessage,
 } from '@/components/ui';
+import { adminUi } from '@/i18n/sections/adminUi';
 
 /** Admin → "קהילה": reports queue, users (ban / unban) and hidden News items (restore). */
 export function ModerationView() {
@@ -67,8 +69,9 @@ export function ModerationView() {
 // ---------- reports ----------
 
 function ReportsSection({ onDone }: { onDone(msg: string): void }) {
+  const au = useSection(adminUi);
   const { t } = useI18n();
-  const m = t.moderation;
+  const m = useSection(adminModeration);
   const reports = useAdminReports(true);
   const n = reports.data?.length ?? 0;
   return (
@@ -78,11 +81,7 @@ function ReportsSection({ onDone }: { onDone(msg: string): void }) {
       title={m.reportsTitle}
       tone={n > 0 ? 'live' : 'success'}
       summary={
-        reports.data
-          ? n > 0
-            ? plural(n, t.adminUi.openReportOne, t.adminUi.openReports)
-            : t.adminUi.noReports
-          : undefined
+        reports.data ? (n > 0 ? plural(n, au.openReportOne, au.openReports) : au.noReports) : undefined
       }
       defaultOpen={n > 0}
       error={loadProblem(t, reports)}
@@ -111,7 +110,7 @@ function reasonLabel(t: Messages, r: ReportGroup['reasons'][number]): string {
 
 function ReportCard({ group, onDone }: { group: ReportGroup; onDone(msg: string): void }) {
   const { t } = useI18n();
-  const m = t.moderation;
+  const m = useSection(adminModeration);
   const resolve = useResolveReport();
   const [confirm, setConfirm] = useState<ResolveAction | null>(null);
   const target = group.target;
@@ -260,7 +259,7 @@ function useDebounced<T>(value: T, ms: number): T {
 
 function UsersSection({ onDone }: { onDone(msg: string): void }) {
   const { t } = useI18n();
-  const m = t.moderation;
+  const m = useSection(adminModeration);
   const [query, setQuery] = useState('');
   const q = useDebounced(query.trim(), 300);
   const users = useAdminUsers(q, true);
@@ -391,7 +390,7 @@ function BanSheet({
   onDone(msg: string): void;
 }) {
   const { t } = useI18n();
-  const m = t.moderation;
+  const m = useSection(adminModeration);
   const ban = useBanUser();
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -568,12 +567,12 @@ function EmailSheet({
   onClose(): void;
   onDone(msg: string): void;
 }) {
-  const { t } = useI18n();
+  const m = useSection(adminModeration);
   return (
     <BottomSheet
       open={user !== null}
       onClose={onClose}
-      title={fmt(t.moderation.editEmailFor, { name: user?.name ?? '' })}
+      title={fmt(m.editEmailFor, { name: user?.name ?? '' })}
     >
       {/* Keyed by user: the field starts with their current email on the very first frame. */}
       {user && <EmailForm key={user.id} user={user} onClose={onClose} onDone={onDone} />}
@@ -591,7 +590,7 @@ function EmailForm({
   onDone(msg: string): void;
 }) {
   const { t } = useI18n();
-  const m = t.moderation;
+  const m = useSection(adminModeration);
   const save = useSetUserEmail();
   const [email, setEmail] = useState(user.email ?? '');
   const [error, setError] = useState<string | null>(null);
@@ -653,13 +652,14 @@ function EmailForm({
 
 // ---------- hidden news ----------
 
-function newsTitle(t: Messages, item: NewsItem): string {
-  return item.title ?? item.text ?? t.moderation.untitled;
+function newsTitle(m: { untitled: string }, item: NewsItem): string {
+  return item.title ?? item.text ?? m.untitled;
 }
 
 function HiddenNewsSection({ onDone }: { onDone(msg: string): void }) {
+  const au = useSection(adminUi);
   const { t } = useI18n();
-  const m = t.moderation;
+  const m = useSection(adminModeration);
   const hidden = useHiddenNews(true);
   const restore = useRestoreNews();
 
@@ -670,13 +670,7 @@ function HiddenNewsSection({ onDone }: { onDone(msg: string): void }) {
       icon={<EyeOffIcon size={18} />}
       title={m.hiddenTitle}
       tone={n > 0 ? 'warning' : 'neutral'}
-      summary={
-        hidden.data
-          ? n > 0
-            ? plural(n, t.adminUi.hiddenOne, t.adminUi.hidden)
-            : t.adminUi.noneHidden
-          : undefined
-      }
+      summary={hidden.data ? (n > 0 ? plural(n, au.hiddenOne, au.hidden) : au.noneHidden) : undefined}
       error={loadProblem(t, hidden)}
       saveError={saveProblem(t, restore)}
       info={m.hiddenBody}
@@ -711,7 +705,7 @@ function HiddenNewsSection({ onDone }: { onDone(msg: string): void }) {
                 </span>
                 <div className="flex min-w-0 flex-1 flex-col leading-tight">
                   <span dir="auto" className="name-start line-clamp-2 text-sm font-semibold text-ink">
-                    {newsTitle(t, item)}
+                    {newsTitle(m, item)}
                   </span>
                   <span className="flex min-w-0 items-center gap-1 text-xs text-muted">
                     <SourceBadge kind={sourceKind(item.source)} size={16} />

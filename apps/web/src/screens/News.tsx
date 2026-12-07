@@ -228,7 +228,7 @@ function Feed({
 }) {
   const { t } = useI18n();
   const feed = useNewsFeed(filter);
-  const head = useNewsHead(feed.isSuccess, filter);
+  const head = useNewsHead(feed.isSuccess && !feed.isFetching, filter);
   const sentinel = useRef<HTMLDivElement>(null);
 
   const items = useMemo(() => {
@@ -318,7 +318,7 @@ function Feed({
             data-testid="new-posts"
             onClick={() => {
               scrollAppTo(0, 'smooth');
-              void feed.refetch().then(() => head.refetch());
+              void feed.refetch();
             }}
             className="pointer-events-auto inline-flex min-h-11 items-center gap-2 rounded-full bg-primary px-4 text-sm font-bold text-on-primary shadow-card"
           >

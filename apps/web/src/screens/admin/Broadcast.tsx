@@ -13,9 +13,9 @@ import type {
   BroadcastTargetsStatus,
 } from '@fant/shared';
 import { fmt, useI18n } from '@/i18n';
-import type { Messages } from '@/i18n';
 import { useSection } from '@/i18n/section';
 import { integrations } from '@/i18n/sections/integrations';
+import { adminBroadcast } from '@/i18n/sections/adminBroadcast';
 import { useDraft } from '@/lib/drafts';
 import { openExternal } from '@/lib/external';
 import { readBroadcastTargets, writeBroadcastTargets } from '@/lib/localState';
@@ -55,6 +55,7 @@ import {
   errorMessage,
 } from '@/components/ui';
 import { scrollAppTo } from '@/lib/scroller';
+import { adminUi } from '@/i18n/sections/adminUi';
 
 /** Same cap as the contract (`BroadcastBodySchema.text`). X has its own weighted 280 on top. */
 export const BROADCAST_MAX = 1000;
@@ -79,8 +80,7 @@ const PLACEHOLDER = /\[[^\]\n]{1,40}\]/;
 
 /** The first thing on the admin home: a big, thumb-friendly way into the live-update composer. */
 export function LiveUpdateCard() {
-  const { t } = useI18n();
-  const b = t.broadcast;
+  const b = useSection(adminBroadcast);
   return (
     <Link
       href="/admin/?view=broadcast"
@@ -135,7 +135,7 @@ type TargetInfo = BroadcastTargetsStatus['targets'][number];
 
 function Composer({ onSent }: { onSent(r: BroadcastResult): void }) {
   const { t } = useI18n();
-  const b = t.broadcast;
+  const b = useSection(adminBroadcast);
   const status = useBroadcastTargets(true);
   const bootstrap = useBootstrap();
   const send = useSendBroadcast();
@@ -404,9 +404,8 @@ function TargetRow({
   checked: boolean;
   onChange(on: boolean): void;
 }) {
-  const { t } = useI18n();
   const ti = useSection(integrations);
-  const b = t.broadcast;
+  const b = useSection(adminBroadcast);
   const available = info?.available === true;
   const paid = info?.paidFeature === true && !available;
   const description = available
@@ -466,8 +465,7 @@ function ConfirmBody({
   onSend(): void;
   onBack(): void;
 }) {
-  const { t } = useI18n();
-  const b = t.broadcast;
+  const b = useSection(adminBroadcast);
   return (
     <div className="flex flex-col gap-3" data-testid="broadcast-confirm">
       <div className="flex flex-col gap-1.5 rounded-xl bg-surface-2 p-3">
@@ -527,7 +525,7 @@ function ConfirmBody({
 
 // ---------- localized outcomes (the API's `code` / `reasonCode`; `detail` / `reason` are English, for logs) ----------
 
-type BroadcastCopy = Messages['broadcast'];
+type BroadcastCopy = Readonly<Record<keyof typeof adminBroadcast.he, string>>;
 
 function notConfigured(b: BroadcastCopy, target: BroadcastTarget): string {
   return target === 'push'
@@ -612,13 +610,12 @@ function useOpenResult(): (r: BroadcastTargetResult) => void {
   };
 }
 
-function resultLinkLabel(b: Messages['broadcast'], target: BroadcastTarget): string {
+function resultLinkLabel(b: BroadcastCopy, target: BroadcastTarget): string {
   return target === 'news' ? b.openNews : target === 'x' ? b.openX : b.open;
 }
 
 function ResultList({ results, compact = false }: { results: BroadcastTargetResult[]; compact?: boolean }) {
-  const { t } = useI18n();
-  const b = t.broadcast;
+  const b = useSection(adminBroadcast);
   const open = useOpenResult();
   return (
     <ul className="flex flex-col divide-y divide-line rounded-xl border border-line">
@@ -667,8 +664,7 @@ function ResultList({ results, compact = false }: { results: BroadcastTargetResu
 }
 
 function ResultsCard({ result, onNew }: { result: BroadcastResult; onNew(): void }) {
-  const { t } = useI18n();
-  const b = t.broadcast;
+  const b = useSection(adminBroadcast);
   // "Skipped" (e.g. no push subscribers yet) is not a failure: the update went out wherever it could.
   const ok = result.results.filter((r) => r.status === 'ok').length;
   const failed = result.results.filter((r) => r.status === 'error').length;
@@ -705,8 +701,9 @@ function ResultsCard({ result, onNew }: { result: BroadcastResult; onNew(): void
 // ---------- history ----------
 
 function HistoryCard() {
+  const au = useSection(adminUi);
   const { t } = useI18n();
-  const b = t.broadcast;
+  const b = useSection(adminBroadcast);
   const history = useBroadcastHistory(true);
   let body: ReactNode;
   if (history.isPending) {
@@ -735,7 +732,7 @@ function HistoryCard() {
       id="broadcast.history"
       icon={<ClockIcon size={18} />}
       title={b.historyTitle}
-      summary={history.data ? (n > 0 ? fmt(t.adminUi.sent, { n }) : t.adminUi.noneSent) : undefined}
+      summary={history.data ? (n > 0 ? fmt(au.sent, { n }) : au.noneSent) : undefined}
       error={loadProblem(t, history)}
     >
       {body}
@@ -744,8 +741,7 @@ function HistoryCard() {
 }
 
 function HistoryItem({ item }: { item: BroadcastHistory['items'][number] }) {
-  const { t } = useI18n();
-  const b = t.broadcast;
+  const b = useSection(adminBroadcast);
   return (
     <li
       className="flex flex-col gap-2 rounded-2xl border border-line bg-surface p-3 shadow-card"
