@@ -143,8 +143,13 @@ export class HotCache {
   private readonly maxBytes: number;
   private readonly onError: (key: string, err: unknown) => void;
   private readonly onStored: (key: string, changed: boolean) => void;
-  /** Keys that had a body at some point (so a re-stored body counts as a change). */
-  private readonly seen = new Set<string>();
+  /**
+   * The last body hash of every key that had a body (kept after the entry is dropped or evicted), so a reloaded
+   * body counts as a change only when its content differs. `forgotten`: the map overflowed once, so a key missing
+   * from it may have been seen (counts as changed).
+   */
+  private readonly seen = new Map<string, string>();
+  private forgotten = false;
   private bytes = 0;
 
   constructor(options: HotCacheOptions) {
@@ -192,10 +197,18 @@ export class HotCache {
     return e === undefined ? null : this.now() - e.storedAt;
   }
 
-  /** Drops every key starting with `prefix` (admin edits, ingested news). */
-  invalidate(prefix: string): void {
-    for (const key of [...this.entries.keys()]) {
-      if (key.startsWith(prefix)) this.drop(key);
+  /**
+   * Drops every key starting with `prefix` (admin edits, ingested news). With `reload`, each dropped key that has a
+   * loader is re-read at once in the background (the database is awake: something was just written): readers join
+   * that load, and `onStored` reports a change only if the new body differs — so a feed version moves once per
+   * real change, before anyone fetches it.
+   */
+  invalidate(prefix: string, options: { reload?: boolean } = {}): Promise<void> {
+    const reload: [string, () => Promise<HotLoad<unknown>>][] = [];
+    for (const [key, e] of [...this.entries]) {
+      if (!key.startsWith(prefix)) continue;
+      if (options.reload === true && e.loader !== undefined) reload.push([key, e.loader]);
+      this.drop(key);
     }
     // In-flight loads under the prefix are now stale: they must not store, and the next read must not join them.
     for (const [key, load] of [...this.inflight]) {
@@ -203,6 +216,15 @@ export class HotCache {
       load.superseded = true;
       this.inflight.delete(key);
     }
+    // Resolves once every re-read has settled (never rejects): one change, one batch of reloads.
+    return Promise.all(
+      reload.map(([key, loader]) =>
+        this.refresh(key, loader, undefined).then(
+          () => undefined,
+          (err: unknown) => this.onError(key, err),
+        ),
+      ),
+    ).then(() => undefined);
   }
 
   get size(): { entries: number; bytes: number } {
@@ -240,10 +262,11 @@ export class HotCache {
         // Invalidated while loading: the caller that started it still gets its result, but it isn't stored.
         if (!flight.superseded) {
           this.store(key, entry);
-          // A key's very first body changes nothing a client could hold; a later different body (or a body after
-          // the key was dropped — its content is unknown) does.
-          const changed = latest === undefined ? this.seen.has(key) : latest.body !== body;
-          this.remember(key);
+          // A key's very first body changes nothing a client could hold; a later body (also after the key was
+          // dropped or evicted: its last hash is remembered) changes something only if its bytes differ.
+          const before = latest?.body.etag ?? this.seen.get(key);
+          const changed = before === undefined ? this.forgotten : before !== body.etag;
+          this.remember(key, body.etag);
           this.onStored(key, changed);
         }
         return entry;
@@ -280,13 +303,9 @@ export class HotCache {
       } catch {
         continue;
       }
-      this.store(e.key, {
-        source: undefined,
-        value,
-        body: new HotBody(Buffer.from(e.json, 'utf8')),
-        storedAt: storedAt(e),
-      });
-      this.remember(e.key);
+      const body = new HotBody(Buffer.from(e.json, 'utf8'));
+      this.store(e.key, { source: undefined, value, body, storedAt: storedAt(e) });
+      this.remember(e.key, body.etag);
       n += 1;
     }
     return n;
@@ -320,9 +339,12 @@ export class HotCache {
     return { reloaded, dropped };
   }
 
-  private remember(key: string): void {
-    if (this.seen.size >= SEEN_KEYS_MAX && !this.seen.has(key)) this.seen.clear();
-    this.seen.add(key);
+  private remember(key: string, etag: string): void {
+    if (this.seen.size >= SEEN_KEYS_MAX && !this.seen.has(key)) {
+      this.seen.clear();
+      this.forgotten = true;
+    }
+    this.seen.set(key, etag);
   }
 
   private touch(key: string, entry: Entry<unknown>): void {

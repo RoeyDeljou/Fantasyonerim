@@ -48,9 +48,11 @@ export const HEARTBEAT_EVERY_MS = HOUR;
 /** Cached integration rows / settings are re-read after this long, but only while the database is awake... */
 export const CACHE_REFRESH_AWAKE_MS = 10 * MINUTE;
 /**
- * ...or unconditionally after this long. Every admin / integrations write in this process drops them at once and the
- * post-boot reconcile re-reads them after a deploy's overlap, so this is only a safety net (it was 12 h: two wakes
- * a day on an idle day).
+ * ...or unconditionally after this long (it was 12 h: two wakes a day on an idle day). This long TTL is only safe
+ * because of two things: every admin / integrations write in this process drops the copies at once, and the
+ * post-boot reconcile (perf/snapshot.ts BootReconciler) re-reads them once after every boot — 3 min after a restore
+ * from a periodic snapshot, else at the first burst after the deploy overlap. Without that reconcile, a setting
+ * changed on a deploy's old instance could stay unseen here for up to 7 days.
  */
 export const CACHE_MAX_AGE_MS = 7 * 24 * HOUR;
 /** A scheduler tick failure (e.g. database unreachable) is logged at most this often per distinct message. */
@@ -82,9 +84,15 @@ export interface RunnerSnapshot {
     memo: Record<string, unknown>;
   }[];
   checks: { id: IntegrationId; ok: boolean; error: string | null; at: number; persistedAt: number }[];
-  integrations: IntegrationConfig[] | null;
+  /**
+   * The cached integration rows WITHOUT `secretsEnc` (credentials never go into the snapshot): a row that had secrets
+   * is re-read from the database when a job first needs it (or by the post-boot reconcile).
+   */
+  integrations: SnapshotIntegration[] | null;
   settings: AppSettings | null;
 }
+
+export type SnapshotIntegration = Omit<IntegrationConfig, 'secretsEnc'> & { hasSecrets: boolean };
 
 interface IntegrationCheckMemory extends IntegrationCheck {
   at: number;
@@ -116,6 +124,8 @@ export class JobRunner {
   private lastQuietRunAt = -Infinity;
   private lastHeartbeatAt = -Infinity;
   private integrationCache: { at: number; rows: Map<IntegrationId, LoadedIntegration> } | null = null;
+  /** Restored from the boot snapshot without their secrets: re-read before first use. */
+  private readonly needSecrets = new Set<IntegrationId>();
   private integrationsStale = false;
   private settingsCache: { at: number; value: AppSettings } | null = null;
   private readonly checks = new Map<IntegrationId, IntegrationCheckMemory>();
@@ -242,6 +252,7 @@ export class JobRunner {
   /** After an admin write (settings, integrations): cached copies are re-read on next use. */
   invalidateCaches(): void {
     this.integrationCache = null;
+    this.needSecrets.clear();
     this.settingsCache = null;
   }
 
@@ -282,7 +293,12 @@ export class JobRunner {
         persistedAt: Number.isFinite(c.persistedAt) ? c.persistedAt : -1,
       })),
       integrations:
-        this.integrationCache === null ? null : [...this.integrationCache.rows.values()].map((r) => r.row),
+        this.integrationCache === null
+          ? null
+          : [...this.integrationCache.rows.values()].map(({ row: { secretsEnc, ...row } }) => ({
+              ...row,
+              hasSecrets: secretsEnc !== null || this.needSecrets.has(row.id),
+            })),
       settings: this.settingsCache?.value ?? null,
     };
   }
@@ -312,8 +328,12 @@ export class JobRunner {
         this.checks.set(c.id, { ok: c.ok, error: c.error, at: c.at, persistedAt: c.persistedAt });
     }
     if (snapshot.integrations !== null) {
+      this.needSecrets.clear();
       const rows = new Map(
-        snapshot.integrations.map((row) => [row.id, describe(row, this.ctx.config.secretsKey)] as const),
+        snapshot.integrations.map(({ hasSecrets, ...row }) => {
+          if (hasSecrets) this.needSecrets.add(row.id);
+          return [row.id, describe({ ...row, secretsEnc: null }, this.ctx.config.secretsKey)] as const;
+        }),
       );
       this.integrationCache = { at: now, rows };
     }
@@ -549,6 +569,7 @@ export class JobRunner {
     const rows = await this.ctx.prisma.integrationConfig.findMany();
     const map = new Map(rows.map((row) => [row.id, describe(row, this.ctx.config.secretsKey)]));
     this.integrationCache = { at: now, rows: map };
+    this.needSecrets.clear();
     this.integrationsStale = false;
     return map;
   }
@@ -556,7 +577,9 @@ export class JobRunner {
   private async integration(id: IntegrationId, now: number): Promise<LoadedIntegration> {
     const cache = this.integrationCache;
     const rows =
-      cache === null || this.cacheExpired(cache.at, now) ? await this.loadIntegrations(now) : cache.rows;
+      cache === null || this.cacheExpired(cache.at, now) || this.needSecrets.has(id)
+        ? await this.loadIntegrations(now)
+        : cache.rows;
     return rows.get(id) ?? loadIntegration(this.ctx.prisma, this.ctx.config.secretsKey, id);
   }
 

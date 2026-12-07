@@ -29,6 +29,31 @@ describe('HotCache', () => {
     expect(loads).toBe(1);
   });
 
+  it('invalidate with reload re-reads at once and reports a change only when the bytes differ (also after eviction)', async () => {
+    const stored: [string, boolean][] = [];
+    const cache = new HotCache({ now: () => 0, onStored: (key, changed) => stored.push([key, changed]) });
+    let content = 'a';
+    let loads = 0;
+    const load = async () => {
+      loads += 1;
+      return { build: () => ({ content }) };
+    };
+    await cache.get('news:1', POLICY, load);
+    await cache.invalidate('news:', { reload: true });
+    expect(loads).toBe(2);
+    content = 'b';
+    await cache.invalidate('news:', { reload: true });
+    // A plain invalidate drops the body; its last hash is remembered for the next load.
+    cache.invalidate('news:');
+    await cache.get('news:1', POLICY, load);
+    expect(stored).toEqual([
+      ['news:1', false],
+      ['news:1', false],
+      ['news:1', true],
+      ['news:1', false],
+    ]);
+  });
+
   it('stale-while-revalidate: a stale key answers at once and refreshes in the background, once', async () => {
     const { cache, advance } = setup();
     let version = 1;

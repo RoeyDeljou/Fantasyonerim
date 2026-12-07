@@ -350,6 +350,24 @@ describe('job community_captain', () => {
     });
   });
 
+  it('a queued vote that fails to save postpones the lock (error logged) instead of finalizing without it', async () => {
+    await castVotes([3, 1]);
+    let fail = true;
+    app.writeBehind.enqueue({
+      key: 'vote:12:stuck',
+      priority: 'normal',
+      apply: async () => {
+        if (fail) throw new Error('constraint');
+      },
+    });
+    pastDeadline();
+    await runJob();
+    expect(await prisma.communityCaptainResult.count()).toBe(0);
+    fail = false;
+    await runJob();
+    expect(await prisma.communityCaptainResult.count({ where: { event: 12 } })).toBe(1);
+  });
+
   it('copies the latest earlier battle (labels, tags, linked teams; FPL Lad empty) when GW N has none', async () => {
     const admin = await adminToken(app, prisma);
     fpl.addEntry(555);

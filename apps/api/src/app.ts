@@ -309,8 +309,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (request.method === 'GET' || request.method === 'HEAD') return payload;
     const path = routePath(request);
     if (reply.statusCode < 400 && /^\/v1\/(admin|integrations)\//.test(path)) {
-      ctx.hot.invalidateConfig();
-      ctx.hot.invalidateNews();
+      // Only the feeds the write can affect are re-read (and their versions move only if the body changed).
+      if (CONFIG_WRITES.test(path)) ctx.hot.invalidateConfig();
+      if (NEWS_WRITES.test(path)) ctx.hot.invalidateNews();
       // The job runner's cached settings / integration rows (its DB-free checks read them).
       jobsRef.current?.invalidateCaches();
     }
@@ -422,7 +423,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     jobs,
     auth,
     ctx.hot.drift.startedAt,
-    () => snapshots.lastRestore.restored,
+    () => snapshots.lastRestore,
     () => app.log,
   );
   app.decorate('reconciler', reconciler);
@@ -448,10 +449,23 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     }
   });
 
-  if (snapshots.enabled) await withDbCause('boot', () => snapshots.restore());
+  if (snapshots.enabled) {
+    await withDbCause('boot', () => snapshots.restore());
+    await snapshots.claim();
+  }
 
   return app;
 }
+
+/**
+ * Admin writes that can change GET /v1/config (settings, league, socials, assistant, the captain battle and the
+ * community captain shown in it, integrations' public links), and those that can change the news feed (moderation,
+ * an integration sync / reconnect, a broadcast). Anything else (admins, invites, push, reports, users, password)
+ * leaves both feeds alone.
+ */
+const CONFIG_WRITES =
+  /^\/v1\/(admin\/(settings|captain-battle|community-captain|fpl-lad-captain|integrations)|integrations)(\/|$)/;
+const NEWS_WRITES = /^\/v1\/(admin\/(news|integrations|broadcast)|integrations)(\/|$)/;
 
 /**
  * The path pattern of the route that handled `request` (e.g. `/v1/community/posts/:id`): Fastify routes on the

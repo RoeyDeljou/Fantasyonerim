@@ -1,7 +1,13 @@
 import type { CommunityCaptainResult, PrismaClient } from '@prisma/client';
+import { createHash } from 'node:crypto';
 import { BOOT_OVERLAP_MS, DriftMemo, type DriftTtl } from '../perf/drift.js';
 import type { FeedVersions } from '../perf/versions.js';
 import { POST_INCLUDE, type PostWithRelations } from './serialize.js';
+
+/** A cheap fingerprint of a feed head's rows (what the head serves). */
+function headPrint(rows: readonly unknown[]): string {
+  return createHash('sha1').update(JSON.stringify(rows)).digest('base64url');
+}
 
 /**
  * Posts read for a feed head beyond `limit + 1`: a viewer who blocked a few of the authors on it is still served
@@ -56,7 +62,8 @@ export class CommunityCache {
   private readonly likes = new Map<string, ViewerLikes>();
   private readonly tallies: DriftMemo<VoteTally>;
   private readonly votes: DriftMemo<number | null>;
-  private readonly headsSeen = new Set<string>();
+  /** Fingerprint of each head's rows as last loaded (a reload bumps the version only when it differs). */
+  private readonly headPrints = new Map<string, string>();
 
   /** Flushes queued write-behind ops under a key prefix before data they change is read from the database. */
   private flushFor: (prefix: string) => Promise<void> = () => Promise.resolve();
@@ -78,9 +85,9 @@ export class CommunityCache {
 
   /** After any write that can change what the feed or the vote shows (posts, likes, comments, users, bans…). */
   invalidate(): void {
+    // No version bump here: the head's reload bumps it only if the rows really changed (`head`).
     this.heads.clear();
     this.tallies.clear();
-    this.versions?.bump('community');
   }
 
   /** After a write that can only change the vote (a vote, a resolved result): the feed head stays. */
@@ -107,9 +114,11 @@ export class CommunityCache {
         take,
         include: POST_INCLUDE,
       });
-      // A head that was loaded before (and dropped / expired) may come back different; a first load can't.
-      if (this.headsSeen.has(String(limit))) this.versions?.bump('community');
-      this.headsSeen.add(String(limit));
+      // A head that was loaded before (and dropped / expired) bumps the version only if its rows changed.
+      const print = headPrint(rows);
+      const before = this.headPrints.get(String(limit));
+      if (before !== undefined && before !== print) this.versions?.bump('community');
+      this.headPrints.set(String(limit), print);
       return { take, rows };
     });
   }
@@ -147,9 +156,12 @@ export class CommunityCache {
     const delta = before === liked ? 0 : liked ? 1 : -1;
     if (delta !== 0) {
       for (const key of this.heads.keys()) {
-        for (const r of this.heads.peek(key)?.rows ?? []) {
+        const head = this.heads.peek(key);
+        for (const r of head?.rows ?? []) {
           if (r.id === postId) (r as { likeCount: number }).likeCount = Math.max(0, r.likeCount + delta);
         }
+        // The version is bumped here, once: the head's reload after the flush must not bump it again.
+        if (head !== undefined) this.headPrints.set(key, headPrint(head.rows));
       }
       this.versions?.bump('community');
     }
@@ -249,7 +261,7 @@ export class CommunityCache {
     const at = this.drift.startedAt + BOOT_OVERLAP_MS;
     for (const h of state.heads) {
       if (this.heads.peek(h.key) === undefined) this.heads.set(h.key, h.value, at);
-      this.headsSeen.add(h.key);
+      if (!this.headPrints.has(h.key)) this.headPrints.set(h.key, headPrint(h.value.rows));
     }
     for (const b of state.blocks) {
       if (this.blocks.peek(b.key) === undefined) this.blocks.set(b.key, new Set(b.value), at);

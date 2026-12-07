@@ -232,8 +232,19 @@ export class HotData {
       now: () => deps.clock.now().getTime(),
       onStored: (key, changed) => {
         if (!changed) return;
-        if (key.startsWith('news:')) deps.versions?.bump('news');
-        else if (key === 'config' || key === 'config:fallback') deps.versions?.bump('config');
+        const feed = key.startsWith('news:')
+          ? 'news'
+          : key === 'config' || key === 'config:fallback'
+            ? 'config'
+            : null;
+        if (feed === null) return;
+        // One change re-read as several bodies (a page and the filter chips): one bump.
+        const batch = this.reloading.get(feed);
+        if (batch !== undefined) {
+          if (batch.bumped) return;
+          batch.bumped = true;
+        }
+        deps.versions?.bump(feed);
       },
       onError: (key, err) => {
         // DB outage mode: the circuit logs the outage once; a refresh refused by it is not news.
@@ -329,10 +340,10 @@ export class HotData {
     this.battleMemo = null;
     this.positionIndex = null;
     this.newEntries = null;
-    this.cache.invalidate('config');
+    // Re-read at once: the config version moves only if the body really changed (onStored), never per write.
+    this.reloadFeed('config', 'config');
     this.cache.invalidate('battle');
     this.cache.invalidate('league:');
-    this.deps.versions?.bump('config');
   }
 
   /** After a profile photo change, a ban / unban or an account deletion (GET /v1/league/avatars). */
@@ -340,9 +351,20 @@ export class HotData {
     this.cache.invalidate(LEAGUE_AVATARS_HOT_KEY);
   }
 
+  /** After news was written: the loaded news bodies are re-read at once; the news version moves only if one changed. */
   invalidateNews(): void {
-    this.cache.invalidate('news:');
-    this.deps.versions?.bump('news');
+    this.reloadFeed('news', 'news:');
+  }
+
+  /** Feeds whose invalidated bodies are being re-read (at most one version bump per batch). */
+  private readonly reloading = new Map<'news' | 'config', { bumped: boolean }>();
+
+  private reloadFeed(feed: 'news' | 'config', prefix: string): void {
+    const batch = { bumped: false };
+    this.reloading.set(feed, batch);
+    void this.cache.invalidate(prefix, { reload: true }).finally(() => {
+      if (this.reloading.get(feed) === batch) this.reloading.delete(feed);
+    });
   }
 
   /** After a write that can change the community feed or the captain vote (community/cache.ts). */

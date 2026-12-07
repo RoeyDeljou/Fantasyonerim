@@ -16,14 +16,30 @@ import {
 } from './helpers.js';
 
 const setup = createTestPrisma();
-/** Every query this app runs, so session lookups can be counted. */
-let queries: string[] = [];
-const counting = new PrismaClient({
-  datasourceUrl: TEST_DATABASE_URL,
-  log: [{ emit: 'event', level: 'query' }],
-});
-counting.$on('query', (e) => queries.push(e.query));
-const sessionReads = () => queries.filter((q) => /^SELECT .*FROM "public"\."Session"/s.test(q)).length;
+/**
+ * Session reads this app sends, counted synchronously when Prisma is asked (a query-log event can land after the
+ * request has finished under load, which made the count flaky).
+ */
+let sessionReadCount = 0;
+const SESSION_READS = new Set([
+  'findMany',
+  'findUnique',
+  'findUniqueOrThrow',
+  'findFirst',
+  'findFirstOrThrow',
+]);
+const base = new PrismaClient({ datasourceUrl: TEST_DATABASE_URL });
+const counting = base.$extends({
+  query: {
+    session: {
+      async $allOperations({ operation, args, query }) {
+        if (SESSION_READS.has(operation)) sessionReadCount += 1;
+        return query(args);
+      },
+    },
+  },
+}) as unknown as PrismaClient;
+const sessionReads = () => sessionReadCount;
 
 let app: FastifyInstance;
 let fpl: FakeFplService;
@@ -37,7 +53,7 @@ afterEach(async () => {
   await app.close();
 });
 afterAll(async () => {
-  await counting.$disconnect();
+  await base.$disconnect();
   await setup.$disconnect();
 });
 
@@ -74,7 +90,7 @@ describe('A. public routes never resolve the session', () => {
     fpl.picks.set('777:9', makePicks(777, 9, 1, 2));
     const fan = await registerUser(app, fpl, 501);
     await restart(); // the fan's session is not cached
-    queries = [];
+    sessionReadCount = 0;
     const publicRoutes = [
       '/v1/config',
       '/v1/fpl/bootstrap',
@@ -129,7 +145,7 @@ describe('A. public routes never resolve the session', () => {
       headers: bearer(fan.token),
     });
     await restart();
-    queries = [];
+    sessionReadCount = 0;
     const feed = CommunityPageSchema.parse((await get('/v1/community/posts', fan.token)).json());
     expect(feed.items[0]).toMatchObject({ id: postId, mine: true, likedByMe: true });
     const forFan = CaptainBattleSchema.parse((await get('/v1/captain-battle', fan.token)).json());
@@ -145,7 +161,7 @@ describe('B. coalesced first-time session lookups', () => {
     const fans = [];
     for (let i = 0; i < 20; i += 1) fans.push(await registerUser(app, fpl, 600 + i));
     await restart();
-    queries = [];
+    sessionReadCount = 0;
     const res = await Promise.all([...fans, ...fans].map((f) => get('/v1/me', f.token)));
     expect(res.every((r) => r.statusCode === 200)).toBe(true);
     expect(res.slice(0, 20).map((r) => MeSchema.parse(r.json()).entryId)).toEqual(
@@ -156,7 +172,7 @@ describe('B. coalesced first-time session lookups', () => {
     // More than a batch: ⌈N / 50⌉ queries.
     for (let i = 20; i < 120; i += 1) fans.push(await registerUser(app, fpl, 600 + i));
     await restart();
-    queries = [];
+    sessionReadCount = 0;
     const many = await Promise.all(fans.map((f) => get('/v1/me', f.token)));
     expect(many.every((r) => r.statusCode === 200)).toBe(true);
     expect(sessionReads()).toBe(Math.ceil(120 / SESSION_BATCH_MAX));
@@ -167,7 +183,7 @@ describe('B. coalesced first-time session lookups', () => {
     const old = await registerUser(app, fpl, 702);
     await setup.session.updateMany({ where: { userId: old.user.id }, data: { expiresAt: new Date(0) } });
     await restart();
-    queries = [];
+    sessionReadCount = 0;
     const [a, b, c] = await Promise.all([
       get('/v1/me', good.token),
       get('/v1/me', old.token),

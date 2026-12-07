@@ -18,12 +18,22 @@ export const BOOT_DRIFT_TTL_MS = MINUTE;
 
 export class DriftTtl {
   readonly startedAt: number;
+  private overlapEndsAt: number;
 
   constructor(
     private readonly clock: Clock,
     startedAt?: number,
   ) {
     this.startedAt = startedAt ?? clock.now().getTime();
+    this.overlapEndsAt = this.startedAt + BOOT_OVERLAP_MS;
+  }
+
+  /**
+   * Ends the boot overlap early (the post-boot reconcile after a snapshot restore, once the old instance is gone):
+   * copies stored from now on get the long TTL.
+   */
+  endOverlap(at: number): void {
+    this.overlapEndsAt = Math.min(this.overlapEndsAt, at);
   }
 
   now(): number {
@@ -34,7 +44,7 @@ export class DriftTtl {
    * How long a copy stored at `storedAt` may be used: `bootMs` while the boot overlap lasts, `longMs` after it.
    */
   ttl(storedAt: number, longMs = DRIFT_TTL_MS, bootMs = BOOT_DRIFT_TTL_MS): number {
-    return storedAt - this.startedAt < BOOT_OVERLAP_MS ? Math.min(longMs, bootMs) : longMs;
+    return storedAt < this.overlapEndsAt ? Math.min(longMs, bootMs) : longMs;
   }
 
   /** Whether a copy stored at `storedAt` is still usable now. */

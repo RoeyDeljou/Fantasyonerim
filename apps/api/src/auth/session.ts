@@ -50,7 +50,49 @@ export interface AuthContext {
   session: Session;
 }
 
-/** One cached session, as kept in memory and in the boot snapshot (token HASH only, never the token). */
+/**
+ * The user / session fields the cached auth paths need, and the only ones written to the boot snapshot (a whitelist:
+ * never credentials — no deprecated recovery-code fields, no ban reason, no user agent, never the raw token).
+ */
+export const SNAPSHOT_USER_FIELDS = [
+  'id',
+  'name',
+  'entryId',
+  'teamName',
+  'role',
+  'locale',
+  'email',
+  'createdAt',
+  'updatedAt',
+  'bannedAt',
+  'avatarUrl',
+  'avatarKey',
+] as const satisfies readonly (keyof User)[];
+export const SNAPSHOT_SESSION_FIELDS = [
+  'id',
+  'userId',
+  'tokenHash',
+  'createdAt',
+  'lastUsedAt',
+  'expiresAt',
+] as const satisfies readonly (keyof Session)[];
+export type SnapshotUser = Pick<User, (typeof SNAPSHOT_USER_FIELDS)[number]>;
+export type SnapshotSession = Pick<Session, (typeof SNAPSHOT_SESSION_FIELDS)[number]>;
+/** A cached session as stored in the boot snapshot. */
+export interface SnapshotSessionEntry {
+  tokenHash: string;
+  verifiedAt: number;
+  user: SnapshotUser;
+  session: SnapshotSession;
+}
+
+function pick<T extends object, K extends keyof T>(value: T, keys: readonly K[]): Pick<T, K> {
+  const out = {} as Pick<T, K>;
+  for (const k of keys) out[k] = value[k];
+  return out;
+}
+
+/** One cached session, as kept in memory (token HASH only, never the token). */
 export interface CachedSession {
   tokenHash: string;
   /** When the row was last read from (or confirmed by) the database. */
@@ -71,10 +113,10 @@ export interface Auth {
    * the global rate limiter keys on it, so public routes don't pay for a session lookup.
    */
   cachedUserId(request: FastifyRequest): string | null;
-  /** The cached sessions (boot snapshot). */
-  exportSessions(): CachedSession[];
+  /** The cached sessions for the boot snapshot: whitelisted fields only (SNAPSHOT_USER_FIELDS). */
+  exportSessions(): SnapshotSessionEntry[];
   /** Restores cached sessions from the boot snapshot (expired ones are skipped). */
-  importSessions(entries: readonly CachedSession[]): number;
+  importSessions(entries: readonly SnapshotSessionEntry[]): number;
   /**
    * Re-reads (one query per SESSION_REVERIFY_BATCH) every cached session verified before `before`: updated, or
    * evicted when gone / expired. Only called while the database is awake anyway.
@@ -310,15 +352,23 @@ export function createAuth(ctx: AppContext): Auth {
       return token;
     },
     exportSessions() {
-      return [...sessions.values()].map((e) => ({ ...e }));
+      return [...sessions.values()].map((e) => ({
+        tokenHash: e.tokenHash,
+        verifiedAt: e.verifiedAt,
+        user: pick(e.value.user, SNAPSHOT_USER_FIELDS),
+        session: pick(e.value.session, SNAPSHOT_SESSION_FIELDS),
+      }));
     },
     importSessions(entries) {
       const nowMs = ctx.clock.now().getTime();
       let n = 0;
       for (const entry of entries) {
-        if (entry.value.session.expiresAt.getTime() <= nowMs) continue;
+        if (entry.session.expiresAt.getTime() <= nowMs) continue;
         if (sessions.has(entry.tokenHash)) continue; // a fresher copy read since boot wins
-        remember({ ...entry });
+        // Fields not in the snapshot are never read from a cached session (admin screens read the database).
+        const user: User = { ...entry.user, recoveryCodeHash: null, recoveryCodeEnc: null, banReason: null };
+        const session: Session = { ...entry.session, userAgent: null };
+        remember({ tokenHash: entry.tokenHash, verifiedAt: entry.verifiedAt, value: { user, session } });
         n += 1;
       }
       return n;

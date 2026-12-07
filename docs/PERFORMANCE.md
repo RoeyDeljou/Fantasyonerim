@@ -260,8 +260,9 @@ changed. Since Nov 2026 the database is touched only when there is real work:
   minute runs now, housekeeping (`cleanup`, `idleEveryMs`) catches up (hourly while awake, otherwise once a day),
   integration rows the runs wrote are re-read, and — at most hourly — the in-memory "last checked" times are written
   back to the lease and integration rows. The admin console shows the newer of the stored and in-memory last check.
-  Cached settings / integration rows are refreshed after 10 min only while awake, unconditionally after 7 days (the
-  API is the only writer; the post-boot reconcile covers a deploy's overlap).
+  Cached settings / integration rows are refreshed after 10 min only while awake, unconditionally after 7 days. That
+  long safety net relies on the API being the only writer and on the **post-boot reconcile** (below) re-reading them
+  once after every boot; without it, a setting changed on a deploy's old instance could go unseen for a week.
 - **User traffic stays off the database**: see "Sessions", "Write-behind" and "Versions and ETags" below. The config
   / news / captain-battle hot data is invalidated on every in-process write and so can keep long TTLs.
 - **Retention** (in the cleanup burst, batched 5,000 rows per statement): notification dedupe rows after 90 days,
@@ -370,17 +371,30 @@ overlays — one wake per boot plus one per first-time visitor. Now the API keep
 memory in the media bucket, `snapshots/app-state.json.enc`, written every 15 minutes when it changed and on every
 graceful shutdown, and restores it at boot:
 
-- contents: cached sessions (token **hashes**, user id, role, expiry), the job runner's leases / state / memos,
-  the news / config / league-avatars hot entries, the community overlays (heads, likes, blocks, votes), the push
-  audience version, the write generation, the usage meter; Zod-validated on restore;
+- contents: cached sessions — the token **hash** (never the token) and a whitelist of user / session fields the
+  cached reads need (`SNAPSHOT_USER_FIELDS` in `auth/session.ts`: id, name, email, FPL Team ID, team name, role,
+  locale, ban time, avatar, timestamps; session id / expiry). It therefore **contains fans' names and email
+  addresses**, encrypted like the backups. Never in it: credentials (no deprecated recovery-code fields, no admin
+  password data, no social tokens — integration rows are stored **without `secretsEnc`** and re-read from the
+  database the first time a job needs their credentials), ban reasons, user agents. Also: the job runner's leases /
+  state / memos, the news / config / league-avatars hot entries, the community overlays (heads, likes, blocks,
+  votes), the push audience version, the write generation, the usage meter. Zod-validated on restore;
 - AES-256-GCM, key = HKDF-SHA256 of `SECRETS_KEY` with its own salt (not the backups' key), gzip inside;
   `Cache-Control: private, no-store`, and the web host 404s `/media/snapshots/*`;
 - ignored (the API warms up from the database as before, with a `boot snapshot ignored` warning) when it is older than
   24 h, of another format version, written against a different Prisma schema, undecryptable (other `SECRETS_KEY`) or
   invalid; job memos are only reused when the code version (`RENDER_GIT_COMMIT`) is the same;
-- reconciled: the first time the database is awake anyway after the 10-minute boot overlap (or unconditionally 6 h
-  after a restore), the restored copies are re-checked (leases, integrations, settings, hot data, sessions) and every
-  feed version bumped;
+- reconciled (`BootReconciler`): the restored copies are re-read (leases, integrations, settings, hot data, community
+  overlays, sessions: ~22 statements in one burst, measured) and every feed version bumped:
+  - after a **periodic** snapshot (`clean: false`) — the normal zero-downtime deploy, where Render starts the new
+    instance while the old one still serves and may take posts, likes or sign-outs after its last periodic
+    snapshot — **3 minutes after boot, even if that wakes the database** (one burst per deploy; the old instance is
+    stopped by then). The boot overlap then ends: copies loaded afterwards get the long TTL. Until then the new
+    instance may serve the restored copies (at most ~3 minutes behind);
+  - after a **clean** (shutdown) snapshot — a restart where the old process had already stopped and flushed — at
+    the first moment the database is awake anyway after the boot overlap, at the latest 6 h after boot;
+  - the old instance never overwrites the new one's snapshot: every instance writes its own right after booting,
+    and an instance that finds a snapshot written by an instance booted after it stops writing (also on shutdown);
 - only with `MEDIA_STORE=s3` and `BOOT_SNAPSHOT=on` (default). Measured (`tests/bootSnapshot.test.ts`): a signed-in
   app open right after a redeploy (me, config, versions, news, community) sends **0 queries**.
 
@@ -390,7 +404,13 @@ Each feed (`news`, `community`, `config`) has an in-memory version, bumped on ev
 sees; every viewer has an overlay version (their likes, blocks, posts). `GET /v1/versions` returns them from memory
 (never the database, not even for an unknown token), so the web app can skip refetching unchanged feeds on app open.
 The same responses carry a strong ETag built from these versions (`"<epoch>.<feed>.<version>.<anon|vN>[.<variant>]"`);
-`If-None-Match` gets a bodiless 304 from memory. CORS allows `If-None-Match` and exposes `ETag`. A restart changes
+`If-None-Match` gets a bodiless 304 from memory. A version moves **once per real change**, never per write: an
+invalidated body is re-read at once (the database is awake — something was just written) and the feed is bumped only
+if a re-read body's bytes differ from the last ones (hashes are remembered after a body is dropped or evicted); the
+bodies re-read for one change (a page and the filter chips) bump once; the community head bumps only when its rows'
+fingerprint changed. Admin writes re-read only the feeds they can affect (settings / captain battle / integrations →
+config; news moderation / integrations / broadcasts → news). Routes build the ETag after loading the body, so the
+first response after a change already carries the final ETag. CORS allows `If-None-Match` and exposes `ETag`. A restart changes
 the epoch, so a version from before a restart never matches.
 
 ### Usage meter (`perf/usageMeter.ts`, `GET /v1/admin/db-usage`)

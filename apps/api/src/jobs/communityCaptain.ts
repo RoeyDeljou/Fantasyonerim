@@ -81,6 +81,16 @@ export const communityCaptainJob: Job = {
         if (notified || isFinal(existing)) settled.add(gw.id);
         continue;
       }
+      // Votes are saved write-behind; the runner flushed the queue before this run. A vote still queued failed to
+      // save (not an outage: the job doesn't run then): never finalize without it — retry on the next run (the op
+      // is dropped, with an error log, after WRITE_BEHIND_MAX_ATTEMPTS failures).
+      const pendingVotes = `vote:${gw.id}:`;
+      if (app.writeBehind.has(pendingVotes)) await app.writeBehind.flushFor(pendingVotes);
+      if (app.writeBehind.has(pendingVotes)) {
+        ctx.log.error({ event: gw.id }, 'community captain: queued votes not saved yet, result postponed');
+        summary.push(`GW${gw.id}: waiting for queued votes`);
+        continue;
+      }
       const row = await decide(app, gw);
       if (row === null) continue; // another instance got there first
       changed = true;

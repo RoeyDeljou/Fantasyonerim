@@ -136,6 +136,92 @@ describe('versioned ETags and CORS', () => {
   });
 });
 
+describe('one version bump per real change; the first fetch after it already carries the new ETag', () => {
+  const versions = async () => VersionsSchema.parse((await get('/v1/versions')).json());
+  const seq = (token: string) => Number(token.split('.').pop());
+  /** GETs twice: the ETag of the first response after a change must already be the final one. */
+  async function etagTwice(url: string, token?: string): Promise<string> {
+    const first = String((await get(url, token)).headers['etag']);
+    const second = await get(url, token, { 'if-none-match': first });
+    expect(second.statusCode, url).toBe(304);
+    return first;
+  }
+
+  it('config: an admin write that changes nothing (or an unrelated one) keeps the version; a real change bumps once', async () => {
+    const admin = await adminToken(app, prisma);
+    const settings = (spotifyUrl: string | null) =>
+      app.inject({
+        method: 'PUT',
+        url: '/v1/admin/settings',
+        headers: bearer(admin),
+        payload: {
+          leagueId: null,
+          deadlineReminderMinutes: [1440, 120],
+          socials: { spotifyUrl, appleUrl: null, instagramUrl: null, xUrl: null, whatsappUrl: null },
+        },
+      });
+    expect((await settings(null)).statusCode).toBe(200);
+    const e0 = await etagTwice('/v1/config');
+    const v0 = await versions();
+
+    expect((await settings(null)).statusCode).toBe(200);
+    // An admin write that can't touch config or news (an email fix) re-reads neither.
+    const fan = await registerUser(app, fpl, 620);
+    const email = await app.inject({
+      method: 'PUT',
+      url: `/v1/admin/users/${fan.user.id}/email`,
+      headers: bearer(admin),
+      payload: { email: 'new620@example.test' },
+    });
+    expect(email.statusCode, email.body).toBeLessThan(300);
+    expect(await etagTwice('/v1/config')).toBe(e0);
+    expect(await versions()).toMatchObject({ config: v0.config, news: v0.news });
+
+    expect((await settings('https://open.spotify.com/show/abc')).statusCode).toBe(200);
+    const e1 = await etagTwice('/v1/config');
+    expect(e1).not.toBe(e0);
+    const v1 = await versions();
+    expect(seq(v1.config)).toBe(seq(v0.config) + 1);
+    expect(v1.news).toBe(v0.news);
+  });
+
+  it('news: a re-read that finds the same items keeps the version; a new item bumps it once', async () => {
+    const url = '/v1/news?limit=10';
+    const e0 = await etagTwice(url);
+    await etagTwice('/v1/news/filters');
+    const v0 = await versions();
+    app.hot.invalidateNews();
+    expect(await etagTwice(url)).toBe(e0);
+    expect((await versions()).news).toBe(v0.news);
+
+    await prisma.newsItem.create({
+      data: {
+        dedupeKey: 'x:1',
+        source: 'x_post',
+        text: 'New',
+        links: { spotify: null, apple: null, instagram: null, x: 'https://x.com/i/1', audio: null },
+        publishedAt: clock.now(),
+      },
+    });
+    app.hot.invalidateNews();
+    const e1 = await etagTwice(url);
+    expect(e1).not.toBe(e0);
+    await etagTwice('/v1/news/filters');
+    expect(seq((await versions()).news)).toBe(seq(v0.news) + 1);
+  });
+
+  it('community: a new post bumps the version once and the next head fetch carries the final ETag', async () => {
+    const fan = await registerUser(app, fpl, 621);
+    const url = '/v1/community/posts?limit=10';
+    const e0 = await etagTwice(url, fan.token);
+    const v0 = await versions();
+    await newPost(fan.token);
+    const e1 = await etagTwice(url, fan.token);
+    expect(e1).not.toBe(e0);
+    expect(seq((await versions()).community)).toBe(seq(v0.community) + 1);
+  });
+});
+
 describe('write-behind: likes and notification prefs', () => {
   it('a like while the database sleeps is answered from memory, shown in the feed, and saved within 5 minutes', async () => {
     const author = await registerUser(app, fpl, 604);

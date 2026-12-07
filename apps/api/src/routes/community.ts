@@ -125,8 +125,9 @@ export function communityRoutes(
     const query = parseInput(CommunityPageQuerySchema, cleanQuery(request.query));
     const viewer = await viewerId(request);
     if (query.cursor === undefined && query.authorId === undefined) {
-      // The feed head: a versioned ETag (shared feed version + this viewer's overlay version), read before the
-      // body. An unchanged head is a 304 from memory.
+      // The feed head: a versioned ETag (shared feed version + this viewer's overlay version), read AFTER the head
+      // is loaded (a reload that changed it has moved the version). An unchanged head is a 304 from memory.
+      await cache.head(query.limit);
       const etag = ctx.versions.etag('community', viewer, String(query.limit));
       if (notModified(request, reply, etag, CACHE_CONTROL.private, ['authorization'])) return reply;
       reply
