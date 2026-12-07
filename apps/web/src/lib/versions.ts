@@ -165,9 +165,17 @@ export function planFor(
   appliedToken: string | undefined,
 ): Plan {
   if (seen?.v === token) return 'keep';
+  // Someone else is looking now (sign-in / sign-out / admin switch in the app): their likes, blocks and "mine" must
+  // replace the previous viewer's at once, never wait behind a pill.
+  if (viewerChanged(key, seen, token)) return 'refetch';
   if (!opening && appliedToken === token) return 'keep';
   // During a poll a list being read gets its pill (the head query fetches); it refetches on the next open / mount.
   return opening || !hasPill(key) ? 'refetch' : 'mark';
+}
+
+/** A Community copy fetched for another viewer (the `communityViewer` half of its token moved). */
+function viewerChanged(key: QueryKey, seen: Seen | undefined, token: string): boolean {
+  return feedOf(key) === 'community' && !!seen?.v && seen.v.split('|')[1] !== token.split('|')[1];
 }
 
 const applied = new Map<string, string>();
@@ -199,6 +207,8 @@ export function fallBack(qc: QueryClient, opening: boolean): void {
 }
 
 let opening = true;
+/** The current versions request already fell back (its first failure): its retries don't do it again. */
+let fellBack = false;
 /** App opened or resumed: the next versions answer refetches what is on screen (lib/resume.ts calls this). */
 export function noteOpen(): void {
   opening = true;
@@ -209,6 +219,7 @@ export function resetVersionsState(): void {
   pending.clear();
   applied.clear();
   opening = true;
+  fellBack = false;
 }
 
 /**
@@ -222,14 +233,16 @@ export function wireVersions(qc: QueryClient): () => void {
     if (e.type !== 'updated') return;
     const { query, action } = e;
     if (query.queryHash === versionsHash) {
-      if (action.type === 'success') {
+      const t = action.type;
+      if (t === 'fetch') fellBack = false;
+      // A failure falls back at once (a network / proxy error, a cold API: the feeds are fetched right away), while
+      // the versions request keeps retrying (the wake policy) in the background; its retries don't do it again.
+      else if (t === 'success' || ((t === 'failed' || t === 'error') && !fellBack)) {
         const was = opening;
         opening = false;
-        applyVersions(qc, action.data as Versions, was);
-      } else if (action.type === 'error') {
-        const was = opening;
-        opening = false;
-        fallBack(qc, was);
+        fellBack = t !== 'success';
+        if (t === 'success') applyVersions(qc, action.data as Versions, was);
+        else fallBack(qc, was);
       }
       return;
     }

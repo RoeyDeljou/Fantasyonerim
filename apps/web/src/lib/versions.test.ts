@@ -94,6 +94,14 @@ describe('planFor (what a versions answer does to one cached copy)', () => {
     expect(planFor(CONFIG, undefined, 'e.2', false, undefined)).toBe('refetch');
   });
 
+  it('the Community viewer changed (sign-in / sign-out / switch) → refetch at once, even during a poll', () => {
+    const ALL = ['community', 'feed', 'all'] as const;
+    expect(planFor(ALL, { v: 'e.1|e.fan', e: null }, 'e.1|e.admin', false, undefined)).toBe('refetch');
+    expect(planFor(ALL, { v: 'e.1|e.fan', e: null }, 'e.1|-', false, 'e.1|-')).toBe('refetch');
+    // Only the feed moved: still the pill.
+    expect(planFor(ALL, { v: 'e.1|e.fan', e: null }, 'e.2|e.fan', false, undefined)).toBe('mark');
+  });
+
   it('a poll acts once per new token', () => {
     expect(planFor(NEWS, { v: 'e.1', e: null }, 'e.2', false, 'e.2')).toBe('keep');
     expect(planFor(NEWS, { v: 'e.1', e: null }, 'e.2', true, 'e.2')).toBe('refetch'); // reopened: now refetch
@@ -219,6 +227,38 @@ describe('versionedFetch + wireVersions', () => {
       })
       .catch(() => undefined);
     await vi.waitFor(() => expect(ep.load).toHaveBeenCalledTimes(1));
+    unobserve();
+    off();
+  });
+});
+
+describe('a failing /v1/versions', () => {
+  it('falls back to fetching the feeds on its first failure, not after the retries', async () => {
+    const qc = client();
+    const off = wireVersions(qc);
+    qc.setQueryData(VERSIONS_KEY, V1);
+    const ep = endpoint({ league: 1 });
+    const { off: unobserve } = await observe(qc, CONFIG, ep.load);
+    ep.load.mockClear();
+    resetVersionsState(); // = app (re)opened
+    let attempts = 0;
+    const failing = qc
+      .fetchQuery({
+        queryKey: VERSIONS_KEY,
+        queryFn: async () => {
+          attempts++;
+          throw new Error('network');
+        },
+        staleTime: 0,
+        retry: 3,
+        retryDelay: 60_000, // retrying in the background, long after the fallback
+      })
+      .catch(() => undefined);
+    await vi.waitFor(() => expect(ep.load).toHaveBeenCalledTimes(1));
+    expect(attempts).toBe(1);
+    void qc.cancelQueries({ queryKey: VERSIONS_KEY });
+    await failing;
+    expect(ep.load).toHaveBeenCalledTimes(1); // the later error doesn't fall back a second time
     unobserve();
     off();
   });
