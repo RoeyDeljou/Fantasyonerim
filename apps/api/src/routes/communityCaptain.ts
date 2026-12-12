@@ -1,10 +1,13 @@
 import {
   AdminCommunityCaptainResolveBodySchema,
   AdminCommunityCaptainSchema,
+  AdminCommunityCaptainVotersQuerySchema,
+  AdminCommunityCaptainVotersSchema,
   CommunityCaptainStateSchema,
   CommunityCaptainVoteBodySchema,
   FplPlayerIdSchema,
   type AdminCommunityCaptain,
+  type AdminCommunityCaptainVoters,
   type Bootstrap,
   type CommunityCaptainState,
   type Gameweek,
@@ -28,6 +31,7 @@ import { eventsWithOver } from '../gwOver.js';
 import type { AppContext } from '../context.js';
 import type { WriteOp } from '../perf/writeBehind.js';
 import { badRequest, conflict, notFound } from '../errors.js';
+import { mapMediaUrl } from '../media/publicUrl.js';
 import { CACHE_CONTROL, sendHot } from '../perf/http.js';
 import { parseInput, serialize } from '../validate.js';
 import { EventQuerySchema, cleanQuery } from './query.js';
@@ -178,8 +182,14 @@ export function communityCaptainRoutes(
         await ctx.writeBehind.flushFor(`vote:${body.event}:${user.id}`);
         await prisma.communityCaptainVote.upsert({
           where: { event_userId: { event: body.event, userId: user.id } },
-          update: { playerId: body.playerId },
-          create: { event: body.event, userId: user.id, playerId: body.playerId, createdAt: now },
+          update: { playerId: body.playerId, updatedAt: now },
+          create: {
+            event: body.event,
+            userId: user.id,
+            playerId: body.playerId,
+            createdAt: now,
+            updatedAt: now,
+          },
         });
         // The voters count may have changed too: drop the tally before the state below is read.
         ctx.hot.community.setMyVote(body.event, user.id, body.playerId);
@@ -245,6 +255,38 @@ export function communityCaptainRoutes(
       return adminView(query.event ?? null);
     });
 
+    // Who picked a player (the admin card's pop-up). Queued write-behind votes are already saved: the app's
+    // preHandler flushes the queue before every /v1/admin/ request. Deleted accounts' votes are gone (cascade);
+    // banned fans are listed (admin view).
+    admin.get('/v1/admin/community-captain/voters', async (request): Promise<AdminCommunityCaptainVoters> => {
+      const query = parseInput(AdminCommunityCaptainVotersQuerySchema, cleanQuery(request.query));
+      if (query.event > 38) throw badRequest(`Gameweek ${query.event} does not exist`);
+      const rows = await prisma.communityCaptainVote.findMany({
+        where: { event: query.event, playerId: query.playerId },
+        orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+        select: {
+          updatedAt: true,
+          user: { select: { id: true, name: true, teamName: true, entryId: true, avatarUrl: true } },
+        },
+      });
+      return serialize(
+        AdminCommunityCaptainVotersSchema,
+        {
+          event: query.event,
+          playerId: query.playerId,
+          voters: rows.map((r) => ({
+            userId: r.user.id,
+            name: r.user.name,
+            teamName: r.user.teamName,
+            entryId: r.user.entryId,
+            avatarUrl: mapMediaUrl(ctx.mediaUrl, r.user.avatarUrl),
+            votedAt: r.updatedAt.toISOString(),
+          })),
+        },
+        'AdminCommunityCaptainVoters',
+      );
+    });
+
     admin.post('/v1/admin/community-captain/resolve', async (request) => {
       const { user } = await auth.requireAdmin(request);
       const body = parseInput(AdminCommunityCaptainResolveBodySchema, request.body);
@@ -306,8 +348,9 @@ export function voteOp(event: number, userId: string, playerId: number, at: Date
       if (ok === 0) return;
       await db.communityCaptainVote.upsert({
         where: { event_userId: { event, userId } },
-        update: { playerId },
-        create: { event, userId, playerId, createdAt: at },
+        // updatedAt = when the fan picked (not when the queue was saved): the admin voters list sorts by it.
+        update: { playerId, updatedAt: at },
+        create: { event, userId, playerId, createdAt: at, updatedAt: at },
       });
     },
   };

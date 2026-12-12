@@ -1,5 +1,5 @@
 import * as z from 'zod/mini';
-import { FplPlayerIdSchema, GameweekSchema } from './ids.js';
+import { FplEntryIdSchema, FplPlayerIdSchema, GameweekSchema, UserIdSchema } from './ids.js';
 
 /**
  * "My Community Captain" — fans vote for the community captain of the NEXT gameweek.
@@ -97,3 +97,28 @@ export const AdminCommunityCaptainResolveBodySchema = z.object({
   playerId: FplPlayerIdSchema,
 });
 export type AdminCommunityCaptainResolveBody = z.infer<typeof AdminCommunityCaptainResolveBodySchema>;
+
+/** GET /v1/admin/community-captain/voters?event=&playerId= — admins only: who voted for this player in this GW. */
+export const AdminCommunityCaptainVotersQuerySchema = z.object({
+  event: z.coerce.number().check(z.int(), z.positive(), z.maximum(38)),
+  playerId: z.coerce.number().check(z.int(), z.positive()),
+});
+export type AdminCommunityCaptainVotersQuery = z.infer<typeof AdminCommunityCaptainVotersQuerySchema>;
+
+export const AdminCommunityCaptainVoterSchema = z.object({
+  userId: UserIdSchema,
+  name: z.string(),
+  teamName: z._default(z.nullable(z.string()), null),
+  entryId: z._default(z.nullable(FplEntryIdSchema), null),
+  avatarUrl: z._default(z.nullable(z.string().check(z.url())), null),
+  votedAt: z.string().check(z.iso.datetime({ offset: true })),
+});
+export type AdminCommunityCaptainVoter = z.infer<typeof AdminCommunityCaptainVoterSchema>;
+
+export const AdminCommunityCaptainVotersSchema = z.object({
+  event: GameweekSchema,
+  playerId: FplPlayerIdSchema,
+  /** Newest vote first. */
+  voters: z.array(AdminCommunityCaptainVoterSchema),
+});
+export type AdminCommunityCaptainVoters = z.infer<typeof AdminCommunityCaptainVotersSchema>;

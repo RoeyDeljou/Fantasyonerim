@@ -1,4 +1,8 @@
-import { AdminCommunityCaptainSchema, CommunityCaptainStateSchema } from '@fant/shared';
+import {
+  AdminCommunityCaptainSchema,
+  AdminCommunityCaptainVotersSchema,
+  CommunityCaptainStateSchema,
+} from '@fant/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { makeBootstrap, makeEvents, makeFixture, type FakeFplService } from './fakeFpl.js';
@@ -689,5 +693,71 @@ describe('banned voters and late applies', () => {
     expect((await save(13, 4)).statusCode).toBe(200);
     expect((await resolve(admin, { event: 12, playerId: 3 })).statusCode).toBe(200);
     expect((await app.inject({ method: 'GET', url: '/v1/captain-battle' })).json().event).toBe(13);
+  });
+});
+
+describe('GET /v1/admin/community-captain/voters', () => {
+  const voters = (token: string | null, query: string) =>
+    app.inject({
+      method: 'GET',
+      url: `/v1/admin/community-captain/voters${query}`,
+      ...(token === null ? {} : { headers: bearer(token) }),
+    });
+
+  it('lists who picked a player, newest first, including a just-queued vote and banned fans', async () => {
+    const users = await fans(4);
+    const admin = await adminToken(app, prisma);
+    // Fans 0 and 1 vote straight to the database (pick not known in memory yet).
+    expect((await vote(users[0]!.token, { event: 12, playerId: 3 })).statusCode).toBe(200);
+    clock.advance(MIN);
+    expect((await vote(users[1]!.token, { event: 12, playerId: 3 })).statusCode).toBe(200);
+    expect((await vote(users[3]!.token, { event: 12, playerId: 1 })).statusCode).toBe(200);
+    await prisma.user.update({ where: { id: users[1]!.user.id }, data: { bannedAt: new Date() } });
+    // Fan 2 has seen the card: the vote is queued write-behind.
+    expect((await getState(users[2]!.token)).state?.myPick).toBeNull();
+    clock.advance(MIN);
+    expect((await vote(users[2]!.token, { event: 12, playerId: 3 })).statusCode).toBe(200);
+    expect(app.writeBehind.has('vote:')).toBe(true);
+
+    const res = await voters(admin, '?event=12&playerId=3');
+    expect(res.statusCode, res.body).toBe(200);
+    const body = AdminCommunityCaptainVotersSchema.parse(res.json());
+    expect(body.event).toBe(12);
+    expect(body.playerId).toBe(3);
+    expect(body.voters.map((v) => v.userId)).toEqual([
+      users[2]!.user.id,
+      users[1]!.user.id,
+      users[0]!.user.id,
+    ]);
+    expect(body.voters[0]).toMatchObject({ entryId: 102, teamName: 'Team 102', avatarUrl: null });
+    expect(body.voters[0]!.votedAt).toBe(clock.now().toISOString());
+
+    // A fan who switches moves to the top of the new player's list.
+    clock.advance(MIN);
+    expect((await vote(users[0]!.token, { event: 12, playerId: 1 })).statusCode).toBe(200);
+    const p1 = AdminCommunityCaptainVotersSchema.parse((await voters(admin, '?event=12&playerId=1')).json());
+    expect(p1.voters.map((v) => v.userId)).toEqual([users[0]!.user.id, users[3]!.user.id]);
+  });
+
+  it('unknown event/player is an empty list; 401 signed out, 403 for a fan, 400 for a bad query', async () => {
+    const [fan] = await fans(1);
+    const admin = await adminToken(app, prisma);
+    expect((await voters(admin, '?event=20&playerId=999')).json()).toEqual({
+      event: 20,
+      playerId: 999,
+      voters: [],
+    });
+    expect((await voters(null, '?event=12&playerId=3')).statusCode).toBe(401);
+    expect((await voters(fan!.token, '?event=12&playerId=3')).statusCode).toBe(403);
+    for (const q of [
+      '',
+      '?event=12',
+      '?playerId=3',
+      '?event=x&playerId=3',
+      '?event=0&playerId=3',
+      '?event=39&playerId=3',
+    ]) {
+      expect((await voters(admin, q)).statusCode, q).toBe(400);
+    }
   });
 });
