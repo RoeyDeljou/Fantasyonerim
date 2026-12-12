@@ -9,6 +9,7 @@ import { adminCaptainVote } from '@/i18n/sections/adminCaptainVote';
 import { useSection } from '@/i18n/section';
 import { useAdminCaptainVote, useResolveCaptainVote } from '@/lib/captainVoteApi';
 import { writeCardOpen } from '@/lib/localState';
+import { isolate } from '@/lib/text';
 import { useFplIndex } from '@/lib/queries';
 import type { FplIndex } from '@/lib/queries';
 import { useQueryParam } from '@/lib/useQueryParam';
@@ -229,8 +230,8 @@ export function CommunityCaptainCard() {
           title={
             voters
               ? fmt(s.votersTitle, {
-                  name: index.players.get(voters.playerId)?.webName ?? '?',
-                  votes: votesText(voters.votes, s, f),
+                  name: isolate(index.players.get(voters.playerId)?.webName ?? '?'),
+                  votes: isolate(votesText(voters.votes, s, f)),
                 })
               : ''
           }
