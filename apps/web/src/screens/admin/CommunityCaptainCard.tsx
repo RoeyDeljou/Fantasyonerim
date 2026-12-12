@@ -25,7 +25,7 @@ import {
 } from '@/components/icons';
 import { Badge, Button, IconButton, InlineError, Skeleton, Spinner, errorMessage, cx } from '@/components/ui';
 import { PlayerPicker } from './PlayerPicker';
-import { ShareCaptainsSheet } from './ShareSheetLazy';
+import { CaptainVotersSheet, ShareCaptainsSheet } from './ShareSheetLazy';
 
 /** "1 vote" / "5 votes". */
 function votesText(n: number, s: Readonly<Record<'votesOne' | 'votesMany', string>>, f: Formatters): string {
@@ -81,6 +81,9 @@ export function CommunityCaptainCard() {
   const [picking, setPicking] = useState(false);
   const [inviting, setInviting] = useState(false);
   const [done, setDone] = useState<string | null>(null);
+  // The tally row whose voters are shown (null = sheet closed); kept while closing so the title doesn't flash.
+  const [voters, setVoters] = useState<{ playerId: FplPlayerId; votes: number } | null>(null);
+  const [votersOpen, setVotersOpen] = useState(false);
 
   let summary: string | undefined;
   let tone: SummaryTone = 'neutral';
@@ -167,7 +170,16 @@ export function CommunityCaptainCard() {
               </IconButton>
             </div>
             <VoteSummary data={data} index={index} />
-            <Tally data={data} index={index} onPick={pick} pending={resolve.isPending} />
+            <Tally
+              data={data}
+              index={index}
+              onPick={pick}
+              pending={resolve.isPending}
+              onShowVoters={(playerId, votes) => {
+                setVoters({ playerId, votes });
+                setVotersOpen(true);
+              }}
+            />
             {resolve.isError && (
               <InlineError>{errorMessage(t, resolve.error, { bad_request: s.resolveFailed })}</InlineError>
             )}
@@ -206,6 +218,22 @@ export function CommunityCaptainCard() {
           onClose={() => setInviting(false)}
           index={index}
           startMode="vote"
+        />
+      )}
+      {index && (
+        <CaptainVotersSheet
+          open={votersOpen}
+          onClose={() => setVotersOpen(false)}
+          event={eventNow}
+          playerId={voters?.playerId ?? null}
+          title={
+            voters
+              ? fmt(s.votersTitle, {
+                  name: index.players.get(voters.playerId)?.webName ?? '?',
+                  votes: votesText(voters.votes, s, f),
+                })
+              : ''
+          }
         />
       )}
       {index && (
@@ -269,11 +297,14 @@ function Tally({
   index,
   onPick,
   pending,
+  onShowVoters,
 }: {
   data: AdminCommunityCaptain;
   index: FplIndex;
   onPick(id: FplPlayerId): void;
   pending: boolean;
+  /** Tap a row → the "who picked him" sheet. */
+  onShowVoters(id: FplPlayerId, votes: number): void;
 }) {
   const s = useSection(adminCaptainVote);
   const { f } = useI18n();
@@ -295,43 +326,56 @@ function Tally({
               data-player={row.playerId}
               data-tied={isTied ? 'true' : undefined}
               className={cx(
-                'flex flex-col gap-1 rounded-xl border p-2',
+                'flex items-center gap-2 rounded-xl border p-2',
                 isTied ? 'border-live/40 bg-live-soft/40' : 'border-line',
               )}
             >
-              <span className="flex items-center gap-2">
-                <ImageWithFallback
-                  src={p ? fplImage.photo(p.photoCode) : null}
-                  name={p?.webName ?? '?'}
-                  className="h-10 w-8 shrink-0 rounded bg-surface-2 object-cover object-top"
-                  fallbackClassName="size-8 text-[10px]"
-                />
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span dir="auto" className="name-start truncate text-sm font-semibold text-ink">
-                    {p?.webName ?? '?'}
+              <button
+                type="button"
+                className="flex min-h-11 min-w-0 flex-1 flex-col gap-1 rounded-lg text-start"
+                aria-label={`${fmt(s.whoPicked, { name: p?.webName ?? '?' })} (${votesText(row.votes, s, f)})`}
+                aria-haspopup="dialog"
+                onClick={() => onShowVoters(row.playerId, row.votes)}
+                data-testid="vote-row"
+              >
+                <span className="flex w-full items-center gap-2">
+                  <ImageWithFallback
+                    src={p ? fplImage.photo(p.photoCode) : null}
+                    name={p?.webName ?? '?'}
+                    className="h-10 w-8 shrink-0 rounded bg-surface-2 object-cover object-top"
+                    fallbackClassName="size-8 text-[10px]"
+                  />
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span dir="auto" className="name-start truncate text-sm font-semibold text-ink">
+                      {p?.webName ?? '?'}
+                    </span>
+                    <span className="text-xs text-muted">
+                      <bdi>{votesText(row.votes, s, f)}</bdi>
+                      {isTied && <span className="font-semibold text-live"> · {s.tiedMark}</span>}
+                    </span>
                   </span>
-                  <span className="text-xs text-muted">
-                    <bdi>{votesText(row.votes, s, f)}</bdi>
-                    {isTied && <span className="font-semibold text-live"> · {s.tiedMark}</span>}
-                  </span>
+                  <ChevronEndIcon size={16} className="shrink-0 text-muted" />
                 </span>
-                {isTied && (
-                  <Button
-                    className="min-h-11 shrink-0 px-3 text-sm"
-                    disabled={pending}
-                    onClick={() => onPick(row.playerId)}
-                    data-testid="vote-pick"
-                  >
-                    {s.pickThis}
-                  </Button>
-                )}
-              </span>
-              <span aria-hidden="true" className="h-1.5 overflow-hidden rounded-full bg-surface-2">
                 <span
-                  className="block h-full rounded-full bg-primary"
-                  style={{ width: `${Math.max(4, (row.votes / max) * 100)}%` }}
-                />
-              </span>
+                  aria-hidden="true"
+                  className="block h-1.5 w-full overflow-hidden rounded-full bg-surface-2"
+                >
+                  <span
+                    className="block h-full rounded-full bg-primary"
+                    style={{ width: `${Math.max(4, (row.votes / max) * 100)}%` }}
+                  />
+                </span>
+              </button>
+              {isTied && (
+                <Button
+                  className="min-h-11 shrink-0 px-3 text-sm"
+                  disabled={pending}
+                  onClick={() => onPick(row.playerId)}
+                  data-testid="vote-pick"
+                >
+                  {s.pickThis}
+                </Button>
+              )}
             </li>
           );
         })}

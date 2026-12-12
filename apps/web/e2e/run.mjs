@@ -5779,6 +5779,9 @@ async function voteMocks(ctx, bootstrap, EV) {
     admin: null,
     resolves: [],
     resolveFail: null,
+    voters: {},
+    votersFail: false,
+    votersAsked: [],
     battle: null,
     battleConfig: null,
     battlePuts: [],
@@ -5833,6 +5836,18 @@ async function voteMocks(ctx, bootstrap, EV) {
           }),
         );
       return r.fulfill(json(V.admin));
+    },
+  );
+  // GET /v1/admin/community-captain/voters?event=&playerId= — `V.voters[playerId]` (missing = nobody).
+  await ctx.route(
+    (u) => u.origin === API && u.pathname === '/v1/admin/community-captain/voters',
+    (r) => {
+      if (r.request().method() === 'OPTIONS') return r.continue();
+      const q = new URL(r.request().url()).searchParams;
+      const playerId = Number(q.get('playerId'));
+      V.votersAsked.push({ event: Number(q.get('event')), playerId });
+      if (V.votersFail) return r.fulfill(json({ error: { code: 'conflict', message: 'boom' } }, 409));
+      return r.fulfill(json({ event: Number(q.get('event')), playerId, voters: V.voters[playerId] ?? [] }));
     },
   );
   await ctx.route(
@@ -6392,7 +6407,7 @@ async function voteJourneys(browser, userPage) {
     // Manual override: search any player in the picker sheet.
     await ap.getByTestId('vote-pick-hand').click();
     await ap.getByLabel('חיפוש לפי שם שחקן').fill('groß');
-    await ap.getByRole('button', { name: /Groß/ }).first().click();
+    await ap.locator('dialog[open]').getByRole('button', { name: /Groß/ }).first().click();
     await waitUntil(() => a.V.resolves.length === 3, 'the override POST');
     assert(a.V.resolves.at(-1).playerId === 9002, 'override body');
     // The deep link.
@@ -6406,6 +6421,87 @@ async function voteJourneys(browser, userPage) {
     assert((await ap.getByTestId('vote-pick').count()) === 0, 'no one-tap pick while open');
     await a.ctx.close();
   });
+
+  await step(
+    'admin: tap a tally row → a pop-up lists who picked that captain; close returns focus',
+    async () => {
+      const VOTERS_SHOTS = process.env.E2E_VOTERS_SHOTS;
+      const a = await voteContext(browser, { token: adminToken, bootstrap, EV, theme: 'dark' });
+      a.V.admin = tiedAdmin({ status: 'open', deadline: inHours(20), result: null });
+      const ago = (min) => new Date(Date.now() - min * 60_000).toISOString();
+      a.V.voters = {
+        9001: [
+          {
+            userId: 'u1',
+            name: 'דור כהן',
+            teamName: 'Dor FC',
+            entryId: 1000001,
+            avatarUrl: null,
+            votedAt: ago(5),
+          },
+          {
+            userId: 'u2',
+            name: 'Itay Levi',
+            teamName: null,
+            entryId: null,
+            avatarUrl: null,
+            votedAt: ago(90),
+          },
+          {
+            userId: 'u3',
+            name: 'דנה',
+            teamName: 'הפועל דנה',
+            entryId: 1000003,
+            avatarUrl: null,
+            votedAt: ago(60 * 26),
+          },
+        ],
+      };
+      const ap = await a.ctx.newPage();
+      watch(ap, 'vote-voters');
+      await ap.setViewportSize({ width: 390, height: 844 });
+      await ap.goto(`${WEB}/admin/?card=vote`);
+      await ap.getByTestId('vote-tally').waitFor();
+      assert(a.V.votersAsked.length === 0, 'no voters request before a row is tapped');
+      const row = ap.getByRole('button', { name: /מי בחר ב Højlund/ });
+      await row.click();
+      const sheet = ap.getByTestId('voters-sheet');
+      await sheet.getByTestId('voters-list').waitFor();
+      const names = await sheet.getByTestId('voter').allTextContents();
+      assert(names.length === 3, `three voters, got ${names.length}`);
+      for (const n of ['דור כהן', 'Itay Levi', 'דנה'])
+        assert(
+          names.some((t) => t.includes(n)),
+          `voter ${n} listed: ${names}`,
+        );
+      assert(names[0].includes('Dor FC'), 'team name shown');
+      assert(
+        JSON.stringify(a.V.votersAsked.at(-1)) === JSON.stringify({ event: EV, playerId: 9001 }),
+        'query',
+      );
+      const title = await ap.locator('dialog[open]').getAttribute('aria-label');
+      assert(title.includes('Højlund') && title.includes('3'), `title ${title}`);
+      await noHorizontalScroll(ap, 'voters sheet');
+      if (VOTERS_SHOTS) await ap.screenshot({ path: path.join(VOTERS_SHOTS, 'he-dark-admin-voters.png') });
+      await ap.keyboard.press('Escape');
+      await ap.locator('dialog[open]').waitFor({ state: 'detached' });
+      assert(await row.evaluate((el) => el === document.activeElement), 'focus returns to the tapped row');
+      // Empty state.
+      await ap.getByRole('button', { name: /מי בחר ב Groß/ }).click();
+      await ap.getByTestId('voters-empty').waitFor();
+      await ap.keyboard.press('Escape');
+      // Error state + retry.
+      a.V.votersFail = true;
+      await ap.getByRole('button', { name: /מי בחר ב Muharemović/ }).click();
+      await ap.getByTestId('voters-error').waitFor();
+      a.V.votersFail = false;
+      a.V.voters[9003] = [a.V.voters[9001][0]];
+      await ap.getByTestId('voters-error').getByRole('button').click();
+      await ap.getByTestId('voters-list').waitFor();
+      await ap.keyboard.press('Escape');
+      await a.ctx.close();
+    },
+  );
 
   await step(
     'admin: share the captain battle as a 1080×1350 PNG (preview sheet, share/download/copy)',

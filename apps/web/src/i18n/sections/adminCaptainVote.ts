@@ -45,6 +45,12 @@ export const adminCaptainVote = defineSection(
     resolved: 'קפטן הקהילה נקבע: {name}',
     resolveFailed: 'השמירה נכשלה. נסו שוב.',
     tiedMark: 'תיקו',
+    whoPicked: 'מי בחר ב {name}',
+    votersTitle: '{name} · {votes}',
+    votersFailed: 'לא הצלחנו לטעון את רשימת המצביעים.',
+    votersEmpty: 'אף אחד עוד לא בחר בשחקן הזה.',
+    votersLoading: 'טוענים את המצביעים…',
+    votersNoTeam: 'בלי קבוצת FPL',
 
     permanentCleared:
       'בשמירה למחזור אחר, בחירות קפטן הקהילה ו־FPL Lad שלא שונו יתנקו, כי הן שייכות למחזור אחד.',
@@ -139,6 +145,12 @@ export const adminCaptainVote = defineSection(
     resolved: 'Community captain set: {name}',
     resolveFailed: 'Could not save. Try again.',
     tiedMark: 'Tied',
+    whoPicked: 'Who picked {name}',
+    votersTitle: '{name} · {votes}',
+    votersFailed: 'Could not load the voters.',
+    votersEmpty: 'Nobody has picked this player yet.',
+    votersLoading: 'Loading the voters…',
+    votersNoTeam: 'No FPL team',
 
     permanentCleared:
       'The community and FPL Lad picks were cleared, because each belongs to a single gameweek.',

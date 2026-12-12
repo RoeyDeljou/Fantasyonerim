@@ -3,10 +3,12 @@
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AdminCommunityCaptainSchema,
+  AdminCommunityCaptainVotersSchema,
   CommunityCaptainStateSchema,
   type AdminCommunityCaptain,
   type AdminCommunityCaptainResolveBody,
   type CommunityCaptainVoteBody,
+  type FplPlayerId,
   type Gameweek,
 } from '@fant/shared';
 import { request } from './api';
@@ -112,5 +114,24 @@ export function useResolveCaptainVote() {
       void qc.invalidateQueries({ queryKey: qk.captainBattle });
       void qc.invalidateQueries({ queryKey: qk.adminCaptainBattle });
     },
+  });
+}
+
+/**
+ * GET /v1/admin/community-captain/voters?event=&playerId= — who voted for one player in one GW (the admin card's
+ * "who picked him" sheet). `null` = not open: nothing is fetched.
+ */
+export function useCaptainVoters(target: { event: Gameweek; playerId: FplPlayerId } | null) {
+  return useQuery({
+    queryKey: ['admin', CAPTAIN_VOTE_KEY, 'voters', target?.event ?? 0, target?.playerId ?? 0] as const,
+    queryFn:
+      target === null
+        ? skipToken
+        : ({ signal }) =>
+            request('GET', '/v1/admin/community-captain/voters', AdminCommunityCaptainVotersSchema, {
+              signal,
+              query: { event: target.event, playerId: target.playerId },
+            }),
+    staleTime: 10_000,
   });
 }

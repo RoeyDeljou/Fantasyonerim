@@ -7,3 +7,9 @@ export const ShareCaptainsSheet = lazyWhenOpen(
   () => import('./ShareCaptains').then((m) => m.ShareCaptainsSheet),
   (p) => p.open,
 );
+
+/** "Who picked this captain" (admin vote card): its own chunk, fetched on the first tally-row tap. */
+export const CaptainVotersSheet = lazyWhenOpen(
+  () => import('./CaptainVotersSheet').then((m) => m.CaptainVotersSheet),
+  (p) => p.open,
+);
