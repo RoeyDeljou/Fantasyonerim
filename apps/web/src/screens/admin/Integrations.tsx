@@ -234,7 +234,7 @@ function IntegrationCard({ status: s }: { status: IntegrationStatus }) {
         {s.lastError && status === 'error' && (
           <p dir="auto" className="line-clamp-6 text-sm break-words whitespace-pre-line text-live">
             <span className="font-bold">{it.lastError}: </span>
-            {/* Jobs sharing a row each keep one "[scope] …" line (api jobs/content.ts), newest first. */}
+            {/* Jobs sharing a row each keep one "[scope] …" line (api jobs/content.ts), failures first. */}
             {s.lastError.replace(/^\[[a-z_]+\] /gm, '')}
           </p>
         )}

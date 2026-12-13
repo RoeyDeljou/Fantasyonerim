@@ -130,7 +130,7 @@ async function recordResolvers(app: AppContext, resolvers: readonly TrackedResol
         select: { lastError: true },
       });
       const stored = row?.lastError ?? null;
-      const next = mergeNote(stored, YOUTUBE_LINKS_NOTE, r.outcome.error);
+      const next = mergeNote(stored, YOUTUBE_LINKS_NOTE, r.outcome.error, r.outcome.error !== null);
       if (r.outcome.error !== null) {
         await recordIntegrationRun(app.prisma, 'youtube', app.clock.now(), { ok: false, error: next });
       } else if (next !== stored) {

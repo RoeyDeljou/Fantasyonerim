@@ -89,18 +89,21 @@ export function sameNote(stored: string | null, scope: string | undefined, note:
   return ownNote(stored, scope) === clampNote(note, scope);
 }
 
-/** The full lastError to store: this job's line replaced (and put first), the other scopes' lines kept, anything else dropped. */
+/** The full lastError to store: this job's line replaced (first when it failed, last otherwise), the other scopes' lines kept, anything else dropped. */
 export function mergeNote(
   stored: string | null,
   scope: string | undefined,
   note: string | null,
+  failed = false,
 ): string | null {
   if (scope === undefined) return clampNote(note, undefined);
   const own = scopePrefix(scope);
   const others = (stored ?? '').split('\n').filter((l) => /^\[[a-z_]+\] /.test(l) && !l.startsWith(own));
   const mine = clampNote(note, scope);
-  // This job's (newest) line first, so the dashboard shows the latest problem before older notes.
-  const lines = [...(mine === null ? [] : [own + mine]), ...others];
+  // A failing job's line goes first and an informational note (a successful run's skip list) last, so the
+  // dashboard always shows a failure before notes — also when the other job keeps rewriting its own note.
+  const line = mine === null ? [] : [own + mine];
+  const lines = failed ? [...line, ...others] : [...others, ...line];
   return lines.length === 0 ? null : lines.join('\n');
 }
 
@@ -289,7 +292,7 @@ export async function runContentSource(
     ctx.log.warn({ integration: id, error: note }, 'integration poll failed');
     await recordIntegrationRun(app.prisma, id, app.clock.now(), {
       ok: false,
-      error: mergeNote(integration.row.lastError, options.noteScope, note),
+      error: mergeNote(integration.row.lastError, options.noteScope, note, true),
     });
     return { ok: false, fetched: null, ingest: null, pushed: 0, push: null, note, state };
   }
