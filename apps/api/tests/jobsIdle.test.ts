@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { fetchInstagramPosts, fetchInstagramStories } from '@fant/integrations';
 import { IntegrationListSchema } from '@fant/shared';
 import { encryptSecrets } from '../src/integrations/store.js';
 import { JobScheduler, TICK_ERROR_LOG_EVERY_MS } from '../src/jobs/runner.js';
@@ -48,6 +49,18 @@ const files = new Map<string, { contentType: string }>([
   ['https://cdn.ig.test/q.jpg', { contentType: 'image/jpeg' }],
 ]);
 
+/** Instagram's CDN (any signed URL) serves an image; everything else goes to the scripted media fetch. */
+function igCdnFetch(inner: typeof fetch): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('https://scontent.cdninstagram.com/')) {
+      const type = new URL(url).pathname.endsWith('.mp4') ? 'video/mp4' : 'image/jpeg';
+      return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200, headers: { 'content-type': type } });
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+}
+
 async function boot() {
   fakes = fakeIntegrations();
   push = new FakePushProvider();
@@ -55,7 +68,7 @@ async function boot() {
     integrations: fakes.factories,
     push,
     media: new MemoryMediaStore(),
-    fetch: fakeMediaFetch(files).fetch,
+    fetch: igCdnFetch(fakeMediaFetch(files).fetch),
     config: { cronSecret: CRON, vapidPublicKey: 'BKEY' },
   }));
   // Oct 28 12:00Z: GW11 finished + official, GW12 next; nothing live.
@@ -116,6 +129,123 @@ async function connectInstagram() {
     update: data,
     create: { id: 'instagram', ...data },
   });
+}
+
+const IG_CONFIG = { igUserId: '1784', accessToken: 'page-token', username: 'fantasyonerimfpl' };
+
+/**
+ * A fake Graph API in the shape Instagram really answers (fields as requested by @fant/integrations), where every
+ * poll changes only what Instagram changes between identical feeds: signed CDN URLs (oe/_nc_ohc tokens) on media,
+ * thumbnails and carousel children, like/comment counts, paging cursors, the order of same-day posts, a carousel
+ * child that sometimes comes back without media_url, and the timestamp format.
+ */
+function realisticInstagram(nowMs: number) {
+  const state = {
+    poll: 0,
+    /** When set: a new post published at this time. */
+    newPostAt: null as number | null,
+    editedCaption: null as string | null,
+    deleted: null as string | null,
+    ctx(kind: 'media' | 'stories') {
+      const body = kind === 'media' ? media() : stories();
+      return {
+        fetch: (async () =>
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })) as unknown as typeof fetch,
+        now: () => nowMs,
+      };
+    },
+  };
+  const cdn = (path: string) =>
+    `https://scontent.cdninstagram.com/v/t51/${path}?_nc_ohc=${state.poll.toString(36)}x&oe=69${state.poll}AAAA`;
+  const ts = (iso: string) =>
+    state.poll % 2 === 0 ? iso.replace('.000Z', '+0000') : iso.replace('.000Z', '+00:00');
+  const iso = (msAgo: number) => new Date(nowMs - msAgo).toISOString();
+  function media() {
+    const posts: Record<string, unknown>[] = [
+      {
+        id: '18000000000000001',
+        caption: 'קפטן למחזור 8? 🧢\nהאלאנד או סלאח',
+        media_type: 'IMAGE',
+        media_product_type: 'FEED',
+        media_url: cdn('img1.jpg'),
+        permalink: 'https://www.instagram.com/p/DAAAAAAAAA1/',
+        timestamp: ts(iso(2 * HOUR)),
+        like_count: 120 + state.poll,
+        comments_count: 7 + (state.poll % 3),
+      },
+      {
+        id: '18000000000000002',
+        caption: 'רילס מהפרק החדש 🎙️',
+        media_type: 'VIDEO',
+        media_product_type: 'REELS',
+        media_url: cdn('reel.mp4'),
+        thumbnail_url: cdn('reel-thumb.jpg'),
+        permalink: 'https://www.instagram.com/reel/DAAAAAAAAA2/',
+        timestamp: ts(iso(2 * HOUR)),
+        like_count: 300 + state.poll,
+      },
+      {
+        id: '18000000000000003',
+        caption: state.editedCaption ?? 'סיכום GW7 בשלוש תמונות',
+        media_type: 'CAROUSEL_ALBUM',
+        media_product_type: 'FEED',
+        media_url: cdn('c1.jpg'),
+        permalink: 'https://www.instagram.com/p/DAAAAAAAAA3/',
+        timestamp: ts(iso(30 * HOUR)),
+        children: {
+          data: [
+            { media_type: 'IMAGE', media_url: cdn('c1.jpg'), id: '31' },
+            // Sometimes served, sometimes not (CDN hiccup / restricted): ingest keeps what it re-hosted.
+            state.poll % 3 === 0
+              ? { media_type: 'VIDEO', id: '32' }
+              : {
+                  media_type: 'VIDEO',
+                  media_url: cdn('c2.mp4'),
+                  thumbnail_url: cdn('c2-thumb.jpg'),
+                  id: '32',
+                },
+          ],
+        },
+      },
+      {
+        // Copyright-restricted reel (music): Instagram omits media_url on every poll → skipped.
+        id: '18000000000000004',
+        caption: 'עם מוזיקה',
+        media_type: 'VIDEO',
+        media_product_type: 'REELS',
+        permalink: 'https://www.instagram.com/reel/DAAAAAAAAA4/',
+        timestamp: ts(iso(50 * HOUR)),
+      },
+      { id: '18000000000000005', media_type: 'HOLOGRAM' },
+    ];
+    // Two posts at the same second: Instagram's order between them is not stable.
+    if (state.poll % 2 === 1) posts.unshift(...posts.splice(1, 1));
+    if (state.newPostAt !== null) {
+      posts.unshift({
+        id: '18000000000000009',
+        caption: 'פרק חדש!',
+        media_type: 'IMAGE',
+        media_product_type: 'FEED',
+        media_url: cdn('new.jpg'),
+        permalink: 'https://www.instagram.com/p/DAAAAAAAAA9/',
+        timestamp: ts(new Date(state.newPostAt).toISOString()),
+      });
+    }
+    return {
+      data: posts.filter((p) => p['id'] !== state.deleted),
+      paging: {
+        cursors: { before: `QVFI${state.poll}a`, after: `QVFI${state.poll}b` },
+        next: `https://graph.facebook.com/v26.0/1784/media?after=QVFI${state.poll}b`,
+      },
+    };
+  }
+  function stories() {
+    return { data: [] };
+  }
+  return state;
 }
 
 describe('job runner: zero-query idle ticks', () => {
@@ -271,6 +401,67 @@ describe('content jobs write only when the upstream changed', () => {
     expect(await ticks(10 * MINUTE)).toBeGreaterThan(0);
     expect(await prisma.newsItem.count({ where: { source: 'instagram_post' } })).toBe(2);
     expect(await ticks(HOUR)).toBe(0);
+  });
+
+  it('instagram: 24 h of polls where only volatile Graph fields change cost 0 queries / 0 wakes (posts + stories)', async () => {
+    // Production, Dec 2026: posts and stories record on the same `instagram` row; a skipped copyright-restricted
+    // reel gave the posts job a note the stories job doesn't have, so each run overwrote the other's note and the
+    // other job's next check saw "admin note changed" — every poll woke the database.
+    await connectInstagram();
+    await fan(601);
+    const graph = realisticInstagram(clock.now().getTime());
+    const poll = async () => {
+      graph.poll += 1;
+      fakes.igPosts.next = await fetchInstagramPosts(IG_CONFIG, graph.ctx('media'));
+      fakes.igStories.next = await fetchInstagramStories(IG_CONFIG, graph.ctx('stories'));
+    };
+    await poll();
+    await app.jobs.runDue(); // boot: first syncs (silent backfill)
+    await ticks(20 * MINUTE, poll);
+    expect(await prisma.newsItem.count({ where: { source: 'instagram_post' } })).toBe(3);
+    const row = await prisma.integrationConfig.findUniqueOrThrow({ where: { id: 'instagram' } });
+    expect(row.lastError).toBe(
+      '[posts] 2 item(s) skipped (18000000000000004: no media_url (copyright-restricted or unavailable media))',
+    );
+
+    const wakes = app.db.meter.report().wakes;
+    const polls = fakes.igPosts.cursors.length;
+    expect(await ticks(24 * HOUR, poll)).toBe(0);
+    expect(app.db.meter.report().wakes).toBe(wakes);
+    // Upstream was polled all along (quiet hours 02–07 Israel time: every 30 min).
+    expect(fakes.igPosts.cursors.length - polls).toBeGreaterThan(100);
+
+    // A real new post: one burst, imported and pushed.
+    const pushedBefore = push.sent.length;
+    graph.newPostAt = clock.now().getTime();
+    expect(await ticks(10 * MINUTE, poll)).toBeGreaterThan(0);
+    expect(await prisma.newsItem.count({ where: { source: 'instagram_post' } })).toBe(4);
+    expect(push.sent.length - pushedBefore).toBe(1);
+    expect(app.db.meter.report().wakes).toBe(wakes + 1);
+    expect(await ticks(2 * HOUR, poll)).toBe(0);
+
+    // An edited caption is saved on the next poll; a deleted post is noticed (one run), then quiet again.
+    graph.editedCaption = 'סיכום GW7 בשלוש תמונות (מעודכן)';
+    expect(await ticks(10 * MINUTE, poll)).toBeGreaterThan(0);
+    const edited = await prisma.newsItem.findUniqueOrThrow({
+      where: { dedupeKey: 'instagram:18000000000000003' },
+    });
+    expect(edited.text).toBe(graph.editedCaption);
+    expect(await ticks(HOUR, poll)).toBe(0);
+    graph.deleted = '18000000000000001';
+    expect(await ticks(10 * MINUTE, poll)).toBeGreaterThan(0);
+    expect(await ticks(HOUR, poll)).toBe(0);
+  });
+
+  it('youtube: the podcast relink failing on YouTube and the youtube job keep separate notes (no ping-pong)', async () => {
+    const { ownNote, mergeNote } = await import('../src/jobs/content.js');
+    const both = mergeNote(mergeNote(null, 'episode_links', 'quota'), 'videos', '1 item(s) skipped (x: y)');
+    expect(both).toBe('[episode_links] quota\n[videos] 1 item(s) skipped (x: y)');
+    expect(ownNote(both, 'videos')).toBe('1 item(s) skipped (x: y)');
+    expect(ownNote(both, 'episode_links')).toBe('quota');
+    expect(mergeNote(both, 'episode_links', null)).toBe('[videos] 1 item(s) skipped (x: y)');
+    // A legacy unscoped note is replaced by the first scoped write.
+    expect(mergeNote('old note', 'videos', null)).toBeNull();
   });
 
   it('the admin console shows the in-memory last check of a DB-free poll', async () => {

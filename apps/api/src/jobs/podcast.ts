@@ -14,7 +14,16 @@ import {
   type LoadedIntegration,
 } from '../integrations/store.js';
 import { readLinks } from '../news/serialize.js';
-import { planContentPoll, runContentSource, runSummary, type ContentCarry } from './content.js';
+import {
+  YOUTUBE_LINKS_NOTE,
+  mergeNote,
+  ownNote,
+  planContentPoll,
+  runContentSource,
+  runSummary,
+  sameNote,
+  type ContentCarry,
+} from './content.js';
 import {
   fillEpisodeThumbnails,
   THUMBNAIL_BATCH,
@@ -114,12 +123,20 @@ async function recordResolvers(app: AppContext, resolvers: readonly TrackedResol
   for (const r of resolvers) {
     if (!r.outcome.called) continue;
     if (r.id === 'youtube') {
-      // YouTube's row also carries its own job's status (imported Shorts/videos): only a failed link lookup
-      // is recorded here; a success is reported by the youtube job itself.
+      // YouTube's row also carries its own job's status (imported Shorts/videos): the link lookups own one line of
+      // its note (so neither job mistakes the other's note for a change); a success only clears that line.
+      const row = await app.prisma.integrationConfig.findUnique({
+        where: { id: 'youtube' },
+        select: { lastError: true },
+      });
+      const stored = row?.lastError ?? null;
+      const next = mergeNote(stored, YOUTUBE_LINKS_NOTE, r.outcome.error);
       if (r.outcome.error !== null) {
-        await recordIntegrationRun(app.prisma, 'youtube', app.clock.now(), {
-          ok: false,
-          error: r.outcome.error,
+        await recordIntegrationRun(app.prisma, 'youtube', app.clock.now(), { ok: false, error: next });
+      } else if (next !== stored) {
+        await app.prisma.integrationConfig.updateMany({
+          where: { id: 'youtube' },
+          data: { lastError: next },
         });
       }
       continue;
@@ -405,12 +422,15 @@ export const podcastJob: Job = {
         resolvers,
       );
       const rows = { apple, spotify, youtube };
+      // The YouTube row's note is shared with the youtube job: only the link lookups' own line counts.
+      const scopeOf = (id: (typeof called)[number]['id']) =>
+        id === 'youtube' ? YOUTUBE_LINKS_NOTE : undefined;
       const newError = called.some(
         (r) =>
-          r.outcome.error !== null && (r.id === 'youtube' || r.outcome.error !== rows[r.id].row.lastError),
+          r.outcome.error !== null && !sameNote(rows[r.id].row.lastError, scopeOf(r.id), r.outcome.error),
       );
       const recovered = called.some(
-        (r) => r.id !== 'youtube' && r.outcome.error === null && rows[r.id].row.lastError !== null,
+        (r) => r.outcome.error === null && ownNote(rows[r.id].row.lastError, scopeOf(r.id)) !== null,
       );
       if (missing.some((item) => linksChange(item, links)) || newError || recovered) {
         return {

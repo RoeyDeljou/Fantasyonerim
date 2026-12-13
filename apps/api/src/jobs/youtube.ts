@@ -8,7 +8,13 @@ import { PodcastMetaSchema } from '@fant/shared';
 import type { AppContext } from '../context.js';
 import { loadIntegration } from '../integrations/store.js';
 import { readLinks } from '../news/serialize.js';
-import { carriedSource, planContentPoll, runContentSource, runSummary } from './content.js';
+import {
+  YOUTUBE_VIDEOS_NOTE,
+  carriedSource,
+  planContentPoll,
+  runContentSource,
+  runSummary,
+} from './content.js';
 import { MINUTE, type Job } from './types.js';
 
 /** Podcast episodes compared against YouTube uploads (the feed only lists the newest 15 uploads). */
@@ -117,7 +123,11 @@ export const youtubeJob: Job = {
       { channelId: yt.settings['channelId'] ?? '' },
       ctx.app.integrationCtx,
     );
-    const poll = await planContentPoll(ctx, yt, source, { rehost: true, stateKey: 'synced' });
+    const poll = await planContentPoll(ctx, yt, source, {
+      rehost: true,
+      stateKey: 'synced',
+      noteScope: YOUTUBE_VIDEOS_NOTE,
+    });
     return poll.changed
       ? { run: true, reason: poll.reason, carry: poll.carry }
       : { run: false, summary: poll.reason };
@@ -139,6 +149,7 @@ export const youtubeJob: Job = {
     const result = await runContentSource(ctx, yt, filtered.source, {
       rehost: true,
       stateKey: 'synced',
+      noteScope: YOUTUBE_VIDEOS_NOTE,
       fingerprint: raw.fingerprint,
     });
     const hidden = await hideEpisodeVideos(app, episodes);

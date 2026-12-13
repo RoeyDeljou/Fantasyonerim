@@ -235,9 +235,13 @@ changed. Since Nov 2026 the database is touched only when there is real work:
 - **DB-free checks** (`Job.plan`). A due job first decides from memory whether there is anything to write, and only
   then takes the lease (the `UPDATE … RETURNING` lease still guards every real run):
   - content jobs (podcast RSS, YouTube, Instagram posts/stories) poll upstream with the cached cursor and compare
-    with the last saved result — HTTP 304, or the same fingerprint (`fingerprintResult`: what ingest would write;
-    re-hosted media by kind only, since their CDN URLs rotate) and the same admin note. The fetched result is handed
-    to the run, so upstream is never fetched twice. The podcast's 30-minute relink asks Spotify/Apple/YouTube about
+    with the last saved result — HTTP 304, or the same fingerprint (`fingerprintResult`: what ingest would write,
+    order-insensitive; re-hosted media only as "has media", since their CDN URLs rotate and ingest never re-downloads
+    them) and the same admin note. Where several jobs record on one integration row (Instagram posts + stories on
+    `instagram`; the youtube job + the podcast's YouTube link lookups on `youtube`) each owns one `[scope] …` line of
+    its note (`ownNote` / `mergeNote`) — until Dec 2026 they overwrote each other's note, so a skipped
+    copyright-restricted reel made every Instagram poll a "changed note" (6 wakes/hour, ~55 awake min/hour). The
+    fetched result is handed to the run, so upstream is never fetched twice. The podcast's 30-minute relink asks Spotify/Apple/YouTube about
     the recent episodes held in memory, and audio-only episodes' thumbnails are re-checked via oEmbed — the database
     only when something was found. A repeated identical failure is recorded once;
   - X: DB-free even when a fetch is due (admin interval, twice a day by default): the fetch happens in the plan and

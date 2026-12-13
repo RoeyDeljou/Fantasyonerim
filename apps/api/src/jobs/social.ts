@@ -17,10 +17,15 @@ function instagramConfig(ig: LoadedIntegration) {
 async function planInstagram(
   ctx: JobPlanContext,
   create: (app: AppContext, ig: LoadedIntegration) => ContentSource,
+  noteScope: string,
 ): Promise<JobPlan> {
   const ig = await ctx.integration('instagram');
   if (!ig.active) return { run: false, summary: 'instagram not connected' };
-  const poll = await planContentPoll(ctx, ig, create(ctx.app, ig), { rehost: true, stateKey: 'synced' });
+  const poll = await planContentPoll(ctx, ig, create(ctx.app, ig), {
+    rehost: true,
+    stateKey: 'synced',
+    noteScope,
+  });
   return poll.changed
     ? { run: true, reason: poll.reason, carry: poll.carry }
     : { run: false, summary: poll.reason };
@@ -31,16 +36,27 @@ const postsSource = (app: AppContext, ig: LoadedIntegration) =>
 const storiesSource = (app: AppContext, ig: LoadedIntegration) =>
   app.integrations.createInstagramStoriesSource(instagramConfig(ig), app.integrationCtx);
 
+/**
+ * Both Instagram jobs record on the one `instagram` row: each owns its own line of the admin note (a skipped
+ * copyright-restricted reel must not look like a "changed note" to the stories job, and vice versa).
+ */
+const POSTS_NOTE = 'posts';
+const STORIES_NOTE = 'stories';
+
 export const instagramPostsJob: Job = {
   name: 'instagram_posts',
   everyMs: 10 * MINUTE,
-  plan: (ctx) => planInstagram(ctx, postsSource),
+  plan: (ctx) => planInstagram(ctx, postsSource, POSTS_NOTE),
   async run(ctx) {
     const { app } = ctx;
     const ig = await loadIntegration(app.prisma, app.config.secretsKey, 'instagram');
     if (!ig.active) return { summary: 'instagram not connected' };
     const source = postsSource(app, ig);
-    const result = await runContentSource(ctx, ig, source, { rehost: true, stateKey: 'synced' });
+    const result = await runContentSource(ctx, ig, source, {
+      rehost: true,
+      stateKey: 'synced',
+      noteScope: POSTS_NOTE,
+    });
     return { summary: runSummary(result), state: result.state };
   },
 };
@@ -48,13 +64,17 @@ export const instagramPostsJob: Job = {
 export const instagramStoriesJob: Job = {
   name: 'instagram_stories',
   everyMs: 5 * MINUTE,
-  plan: (ctx) => planInstagram(ctx, storiesSource),
+  plan: (ctx) => planInstagram(ctx, storiesSource, STORIES_NOTE),
   async run(ctx) {
     const { app } = ctx;
     const ig = await loadIntegration(app.prisma, app.config.secretsKey, 'instagram');
     if (!ig.active) return { summary: 'instagram not connected' };
     const source = storiesSource(app, ig);
-    const result = await runContentSource(ctx, ig, source, { rehost: true, stateKey: 'synced' });
+    const result = await runContentSource(ctx, ig, source, {
+      rehost: true,
+      stateKey: 'synced',
+      noteScope: STORIES_NOTE,
+    });
     return { summary: runSummary(result), state: result.state };
   },
 };

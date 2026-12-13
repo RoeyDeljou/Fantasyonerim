@@ -17,26 +17,90 @@ const MEMO_CURSOR = 'cursor';
 
 /**
  * A stable fingerprint of what ingest would write for a poll result: unchanged fingerprint = an upsert of the same
- * drafts would be a no-op. Re-hosted media are compared by kind only (ingest never re-downloads them once stored;
- * their CDN URLs rotate on every poll), direct media by URL (ingest compares those).
+ * drafts would be a no-op. Re-hosted media count only as "has media" (ingest re-hosts only an item stored without
+ * media; their CDN URLs rotate on every poll and a carousel child can come and go), direct media by URL (ingest
+ * compares those). Order-insensitive (ingest upserts by dedupeKey), so a reordered page is not "new content".
  */
 export function fingerprintResult(result: SourceResult, rehost: boolean): string {
   const media = (d: NewsItemDraft) =>
-    d.media.map((m) => (rehost ? [m.kind] : [m.kind, m.sourceUrl, m.posterSourceUrl, m.width, m.height]));
-  const items = result.items.map((d) => [
-    d.dedupeKey,
-    d.source,
-    d.title,
-    d.text,
-    d.links,
-    d.podcast,
-    d.publishedAt.getTime(),
-    d.expiresAt?.getTime() ?? null,
-    media(d),
-  ]);
+    rehost
+      ? d.media.length > 0
+      : d.media.map((m) => [m.kind, m.sourceUrl, m.posterSourceUrl, m.width, m.height]);
+  const items = result.items
+    .map((d) => [
+      d.dedupeKey,
+      d.source,
+      d.title,
+      d.text,
+      d.links,
+      d.podcast,
+      d.publishedAt.getTime(),
+      d.expiresAt?.getTime() ?? null,
+      media(d),
+    ])
+    .sort(byJson);
+  const skipped = result.skipped.map((s) => [s.externalId, s.reason]).sort(byJson);
   return createHash('sha256')
-    .update(JSON.stringify([items, result.skipped, result.accountLabel]))
+    .update(JSON.stringify([items, skipped, result.accountLabel]))
     .digest('base64url');
+}
+
+function byJson(a: unknown, b: unknown): number {
+  const x = JSON.stringify(a);
+  const y = JSON.stringify(b);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/** recordIntegrationRun keeps 1,000 characters of lastError; a scoped line gets a share of that. */
+const NOTE_MAX = 1000;
+const SCOPED_NOTE_MAX = 480;
+
+/** The note as it would be stored for `scope` (one line, clamped like the column). */
+function clampNote(note: string | null, scope: string | undefined): string | null {
+  if (note === null) return null;
+  return scope === undefined
+    ? note.slice(0, NOTE_MAX)
+    : note.replace(/\s*\n\s*/g, ' ').slice(0, SCOPED_NOTE_MAX);
+}
+
+/**
+ * The `youtube` row is shared too: the youtube job's own status ("videos") and the podcast job's YouTube
+ * episode-link lookups ("episode_links").
+ */
+export const YOUTUBE_VIDEOS_NOTE = 'videos';
+export const YOUTUBE_LINKS_NOTE = 'episode_links';
+
+const scopePrefix = (scope: string) => `[${scope}] `;
+
+/**
+ * The part of an integration row's lastError that belongs to one job. Instagram posts and stories share the
+ * `instagram` row: each owns one "[scope] …" line, so one job's note never looks "changed" to the other (which
+ * made them overwrite each other's note on every poll and wake the database every time).
+ */
+export function ownNote(stored: string | null, scope: string | undefined): string | null {
+  if (scope === undefined || stored === null) return stored;
+  const prefix = scopePrefix(scope);
+  const line = stored.split('\n').find((l) => l.startsWith(prefix));
+  return line === undefined ? null : line.slice(prefix.length);
+}
+
+/** Whether `note` is what is stored for this job (scoped line, or the whole lastError when unscoped). */
+export function sameNote(stored: string | null, scope: string | undefined, note: string | null): boolean {
+  return ownNote(stored, scope) === clampNote(note, scope);
+}
+
+/** The full lastError to store: this job's line replaced, the other scopes' lines kept, anything else dropped. */
+export function mergeNote(
+  stored: string | null,
+  scope: string | undefined,
+  note: string | null,
+): string | null {
+  if (scope === undefined) return clampNote(note, undefined);
+  const own = scopePrefix(scope);
+  const others = (stored ?? '').split('\n').filter((l) => /^\[[a-z_]+\] /.test(l) && !l.startsWith(own));
+  const mine = clampNote(note, scope);
+  const lines = [...others, ...(mine === null ? [] : [own + mine])].sort();
+  return lines.length === 0 ? null : lines.join('\n');
 }
 
 /** What a content job's plan hands to its run: the upstream result it already fetched (never fetched twice). */
@@ -65,8 +129,16 @@ export async function planContentPoll(
   ctx: JobPlanContext,
   integration: LoadedIntegration,
   source: ContentSource,
-  options: { rehost: boolean; stateKey: string; extraNotes?: readonly string[] },
+  options: {
+    rehost: boolean;
+    stateKey: string;
+    extraNotes?: readonly string[];
+    /** Set when several jobs share the integration row (see `ownNote`). */
+    noteScope?: string;
+  },
 ): Promise<ContentPoll> {
+  const scope = options.noteScope;
+  const storedNote = integration.row.lastError;
   const id: IntegrationId = integration.row.id;
   const stored = integration.row.cursor;
   const memoCursor = ctx.memo[MEMO_CURSOR] as { base: string | null; value: string | null } | undefined;
@@ -80,7 +152,7 @@ export async function planContentPoll(
     const note = describeIntegrationError(id, err);
     ctx.checked(id, { ok: false, error: note });
     const carry: ContentCarry = { cursor: stored, fetched: null, error: err, fingerprint: null };
-    if (note === integration.row.lastError) {
+    if (sameNote(storedNote, scope, note)) {
       ctx.log.warn({ integration: id, error: note }, 'integration poll failed (unchanged)');
       return { changed: false, reason: 'same failure as last time', carry };
     }
@@ -90,7 +162,7 @@ export async function planContentPoll(
   const carry: ContentCarry = { cursor: stored, fetched, error: null, fingerprint };
   if (firstSync) return { changed: true, reason: 'first sync', carry };
   const note = summarizeProblems(fetched, EMPTY_INGEST, options.extraNotes);
-  if (note !== integration.row.lastError) return { changed: true, reason: 'admin note changed', carry };
+  if (!sameNote(storedNote, scope, note)) return { changed: true, reason: 'admin note changed', carry };
   if (fetched.accountLabel !== null && fetched.accountLabel !== integration.row.accountLabel) {
     return { changed: true, reason: 'account label changed', carry };
   }
@@ -190,6 +262,8 @@ export async function runContentSource(
     rehost: boolean;
     stateKey: string;
     extraNotes?: readonly string[];
+    /** Set when several jobs share the integration row (see `ownNote`). */
+    noteScope?: string;
     /** The job wrapped the raw source in `carriedSource` itself (e.g. to filter its items): its fingerprint. */
     fingerprint?: () => string | null;
   },
@@ -212,7 +286,10 @@ export async function runContentSource(
   } catch (err) {
     const note = describeIntegrationError(id, err);
     ctx.log.warn({ integration: id, error: note }, 'integration poll failed');
-    await recordIntegrationRun(app.prisma, id, app.clock.now(), { ok: false, error: note });
+    await recordIntegrationRun(app.prisma, id, app.clock.now(), {
+      ok: false,
+      error: mergeNote(integration.row.lastError, options.noteScope, note),
+    });
     return { ok: false, fetched: null, ingest: null, pushed: 0, push: null, note, state };
   }
 
@@ -232,7 +309,7 @@ export async function runContentSource(
   const cursor = ingest.failed.length > 0 ? integration.row.cursor : fetched.cursor;
   await recordIntegrationRun(app.prisma, id, app.clock.now(), {
     ok: true,
-    error: note,
+    error: mergeNote(integration.row.lastError, options.noteScope, note),
     imported: ingest.created.length,
     cursor,
     accountLabel: fetched.accountLabel,
