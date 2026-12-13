@@ -232,9 +232,10 @@ function IntegrationCard({ status: s }: { status: IntegrationStatus }) {
     (s.lastError && status === 'error') || sync.isError ? (
       <div role="alert" className="flex flex-col gap-0.5 rounded-xl bg-live-soft px-3 py-2">
         {s.lastError && status === 'error' && (
-          <p dir="auto" className="line-clamp-3 text-sm break-words text-live">
+          <p dir="auto" className="line-clamp-6 text-sm break-words whitespace-pre-line text-live">
             <span className="font-bold">{it.lastError}: </span>
-            {s.lastError}
+            {/* Jobs sharing a row each keep one "[scope] …" line (api jobs/content.ts), newest first. */}
+            {s.lastError.replace(/^\[[a-z_]+\] /gm, '')}
           </p>
         )}
         {sync.isError && <p className="text-sm font-semibold text-live">{apiText(t, sync.error)}</p>}

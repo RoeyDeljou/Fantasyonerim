@@ -89,7 +89,7 @@ export function sameNote(stored: string | null, scope: string | undefined, note:
   return ownNote(stored, scope) === clampNote(note, scope);
 }
 
-/** The full lastError to store: this job's line replaced, the other scopes' lines kept, anything else dropped. */
+/** The full lastError to store: this job's line replaced (and put first), the other scopes' lines kept, anything else dropped. */
 export function mergeNote(
   stored: string | null,
   scope: string | undefined,
@@ -99,7 +99,8 @@ export function mergeNote(
   const own = scopePrefix(scope);
   const others = (stored ?? '').split('\n').filter((l) => /^\[[a-z_]+\] /.test(l) && !l.startsWith(own));
   const mine = clampNote(note, scope);
-  const lines = [...others, ...(mine === null ? [] : [own + mine])].sort();
+  // This job's (newest) line first, so the dashboard shows the latest problem before older notes.
+  const lines = [...(mine === null ? [] : [own + mine]), ...others];
   return lines.length === 0 ? null : lines.join('\n');
 }
 

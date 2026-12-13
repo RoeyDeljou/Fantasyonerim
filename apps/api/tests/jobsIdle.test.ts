@@ -456,7 +456,11 @@ describe('content jobs write only when the upstream changed', () => {
   it('youtube: the podcast relink failing on YouTube and the youtube job keep separate notes (no ping-pong)', async () => {
     const { ownNote, mergeNote } = await import('../src/jobs/content.js');
     const both = mergeNote(mergeNote(null, 'episode_links', 'quota'), 'videos', '1 item(s) skipped (x: y)');
-    expect(both).toBe('[episode_links] quota\n[videos] 1 item(s) skipped (x: y)');
+    // The newest write comes first, so the dashboard shows the latest problem before older notes.
+    expect(both).toBe('[videos] 1 item(s) skipped (x: y)\n[episode_links] quota');
+    expect(mergeNote(both, 'episode_links', 'quota 2')).toBe(
+      '[episode_links] quota 2\n[videos] 1 item(s) skipped (x: y)',
+    );
     expect(ownNote(both, 'videos')).toBe('1 item(s) skipped (x: y)');
     expect(ownNote(both, 'episode_links')).toBe('quota');
     expect(mergeNote(both, 'episode_links', null)).toBe('[videos] 1 item(s) skipped (x: y)');
