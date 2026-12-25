@@ -44,7 +44,8 @@ export const ANSWER_MAX_CHARS = 200;
 
 export const PLAYER_PUSH_PREF = 'fpl' as const;
 export const BATTLE_URL = '/live/?view=captains';
-export const ADMIN_BATTLE_URL = '/admin/?card=battle';
+/** The admin card with Alfie's captain pick and "Ask now" (web AssistantCard, `?card=assistant`). */
+export const ADMIN_ALFIE_URL = '/admin/?card=assistant';
 export const pickedDedupeKey = (event: number) => `fpl_lad_captain:${event}:picked`;
 export const failedDedupeKey = (event: number) => `fpl_lad_captain:${event}:failed`;
 
@@ -412,7 +413,7 @@ async function pushAdmins(app: AppContext, event: number): Promise<void> {
     dedupeKeys: [failedDedupeKey(event)],
     build: ({ locale }) => ({
       ...fplLadCaptainFailedCopy(locale, event),
-      url: ADMIN_BATTLE_URL,
+      url: ADMIN_ALFIE_URL,
       tag: `fpl-lad-captain-failed-${event}`,
       icon: PUSH_ICON,
       image: null,

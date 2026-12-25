@@ -393,7 +393,7 @@ describe('job fpl_lad_captain', () => {
     expect(adminPushes).toHaveLength(1);
     expect(adminPushes[0]?.payload).toMatchObject({
       title: '\u200F⚠️ הקפטן של FPL Lad לא נבחר (מחזור 12)',
-      url: '/admin/?card=battle',
+      url: '/admin/?card=assistant',
     });
     // No fan push, nothing in the battle.
     expect(sentTo('https://push.test/en')).toHaveLength(0);

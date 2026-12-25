@@ -372,10 +372,9 @@ assigning by hand. It uses the app's **own FPL Lad guest account**, under the ow
    preference on, opens `/live/?view=captains`, and is sent once per GW (`NotificationLog` key
    `fpl_lad_captain:<gw>:picked`), even across restarts.
 
-**An admin's pick always wins.** If an admin saved an FPL Lad player (or a linked team) for the GW in the Captain
-Battle editor, the job does not ask and does not push, and the run is recorded as `manual`. An admin edit after the
-automatic pick stands, because the job never runs twice for a GW. If the editor was opened before the automatic pick
-and still says "not picked yet", saving it keeps the automatic pick.
+**Automatic only.** Admins cannot pick the FPL Lad captain: the Captain Battle editor shows the automatic pick
+read-only, and `PUT /v1/admin/captain-battle` ignores any player or linked team sent for the FPL Lad row and keeps
+the automatic pick (or "not picked yet"). `manual` runs only exist from before Dec 2026 and never block the job.
 
 **Credits.** FPL Lad gives **20 free credits per GW**, and each question costs **1**. Normally that is one question
 per GW, plus one per retry and per admin "Ask now". The balance after the last question is shown on the admin card.
@@ -383,13 +382,12 @@ per GW, plus one per retry and per admin "Ask now". The balance after the last q
 **Failures** (FPL Lad down or slow, out of credits, an answer with no player in it, no match, an ambiguous match) are
 recorded with Alfie's raw answer (first 200 characters) and retried **every 5 minutes** until **deadline − 10 min**.
 After that the GW is `failed` and every admin gets **one** push ("FPL Lad captain not picked (GW N)",
-`/admin/?card=battle`, key `fpl_lad_captain:<gw>:failed`) to pick by hand. If the server slept through the whole
+`/admin/?card=assistant`, key `fpl_lad_captain:<gw>:failed`) to ask Alfie again with **Ask now**. If the server slept through the whole
 window, the job does not ask after the deadline: it closes the GW as failed and pushes the admins.
 
 **Admin** (`/v1/admin/fpl-lad-captain`, docs/API.md): the status (on/off, Team ID, whether a guest account exists,
 the last run with its answer, player, status, credits and error, and the next ask time), a switch to turn it on or
-off, the Team ID, and **Ask now**. Ask now asks for the next GW straight away (1 credit). It never overwrites an
-admin's pick, and it pushes the fans only when `notify: true`. The job still asks again in the window, so the pick is
+off, the Team ID, and **Ask now**. Ask now asks for the next GW straight away (1 credit). It pushes the fans only when `notify: true`. The job still asks again in the window, so the pick is
 fresh.
 
 **Secrets.** The guest token is stored AES-256-GCM-encrypted with `SECRETS_KEY` (`FplLadCaptainConfig.guestTokenEnc`)

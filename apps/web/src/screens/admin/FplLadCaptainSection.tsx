@@ -215,9 +215,7 @@ function AskNow() {
   const outcome = result
     ? result.status === 'picked'
       ? fmt(s.capResultPicked, { name: isolate(result.playerName ?? '?'), gw: result.event })
-      : result.status === 'manual'
-        ? fmt(s.capResultManual, { gw: result.event })
-        : fmt(s.capResultNone, { gw: result.event })
+      : fmt(s.capResultNone, { gw: result.event })
     : null;
 
   return (

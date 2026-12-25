@@ -17,6 +17,8 @@ import { Button, InlineError, Segmented, Spinner, TextField, cx, errorMessage } 
 import { AlfiePanel } from '@/components/assistant/AlfiePanel';
 import { useAlfie } from '@/components/assistant/useAlfie';
 import { FplLadCaptainSection } from './FplLadCaptainSection';
+import { writeCardOpen } from '@/lib/localState';
+import { useQueryParam } from '@/lib/useQueryParam';
 
 const VISIBILITIES: readonly AssistantVisibility[] = ['off', 'admins', 'everyone'];
 
@@ -37,6 +39,15 @@ export function AssistantCard({ server }: { server: AdminSettings }) {
   const [errors, setErrors] = useState<Partial<Record<AssistantField, true>>>({});
   const [flash, setFlash] = useState(false);
   const [preview, setPreview] = useState<AssistantConfig>(saved);
+  // `/admin/?card=assistant` (the admins' "FPL Lad captain not picked" push): open this card and bring it into view.
+  const [cardParam] = useQueryParam('card');
+  useState(() => {
+    if (cardParam === 'assistant') writeCardOpen('settings.assistant', true);
+  });
+  useEffect(() => {
+    if (cardParam !== 'assistant') return;
+    document.querySelector('[data-card="settings.assistant"]')?.scrollIntoView({ block: 'start' });
+  }, [cardParam]);
 
   useEffect(() => {
     if (!flash) return;
