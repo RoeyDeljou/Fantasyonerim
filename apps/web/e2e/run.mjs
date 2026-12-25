@@ -7959,7 +7959,7 @@ async function alfieJourneys(browser, userPage) {
       const result = sec.getByTestId('alfie-captain-result');
       // The player name is isolated (FSI…PDI) inside the Hebrew sentence ("Alfie" is אלפי in Hebrew).
       await result
-        .getByText(`אלפי בחר ב-\u2068${player.webName} (${team.shortName})\u2069 למחזור 15.`, {
+        .getByText(`אלפי בחר ב \u2068${player.webName} (${team.shortName})\u2069 למחזור 15.`, {
           exact: true,
         })
         .waitFor();
