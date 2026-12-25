@@ -457,7 +457,8 @@ describe('job fpl_lad_captain', () => {
       ['Dor', 'CUSTOM', null, 'ENTRY', 555, null],
       ['Guest', 'CUSTOM', null, 'PLAYER', null, 13],
     ]);
-    expect(await fplLadPlayer(11)).toBe(SAKA); // the earlier battle is untouched
+    // The admin's FPL Lad player for GW11 was ignored (automatic-only); GW11 is untouched by the GW12 pick.
+    expect(await fplLadPlayer(11)).toBeNull();
     // The public battle shows GW12 (latest saved).
     const pub = await app.inject({ method: 'GET', url: '/v1/captain-battle' });
     expect(pub.json()).toMatchObject({ event: 12 });
@@ -480,7 +481,7 @@ describe('job fpl_lad_captain', () => {
     expect(await prisma.captainBattle.count({ where: { event: 12 } })).toBe(1);
   });
 
-  it('admin wins: a hand-picked FPL Lad captain before the window is kept (no question, no push)', async () => {
+  it('automatic-only: an admin PUT with a FPL Lad player is ignored; the job still assigns Alfie’s pick', async () => {
     await boot();
     const { admin } = await audience();
     const res = await app.inject({
@@ -489,36 +490,164 @@ describe('job fpl_lad_captain', () => {
       headers: bearer(admin),
       payload: {
         event: 12,
-        entries: [{ label: 'Lad', source: 'player', playerId: SAKA, kind: 'fpl_lad', tag: null }],
+        entries: [
+          { label: 'Lad', source: 'player', playerId: SAKA, kind: 'fpl_lad', tag: 'Alfie' },
+          { label: 'Guest', source: 'player', playerId: 13, kind: 'custom', tag: null },
+        ],
       },
     });
     expect(res.statusCode, res.body).toBe(200);
-    expect(await prisma.fplLadCaptainRun.findUnique({ where: { event: 12 } })).toMatchObject({
-      status: 'manual',
-      source: 'admin',
-      playerId: SAKA,
+    // Label and tag are the admin's; the captain is not.
+    expect(res.json().entries).toContainEqual({
+      label: 'Lad',
+      kind: 'fpl_lad',
+      tag: 'Alfie',
+      source: 'player',
+      playerId: null,
     });
-    await ticksUntil(ASK_AT + 10 * MINUTE);
-    expect(alfie.calls).toHaveLength(0);
-    expect(await fplLadPlayer(12)).toBe(SAKA);
-    expect(push.sent).toHaveLength(0);
-    // An admin "ask now" doesn't overwrite it either.
+    expect(await fplLadPlayer(12)).toBeNull();
+    expect(await prisma.fplLadCaptainRun.findUnique({ where: { event: 12 } })).toBeNull();
+
+    await ticksUntil(ASK_AT + MINUTE);
+    expect(alfie.calls).toHaveLength(1);
+    expect(await fplLadPlayer(12)).toBe(HARVEY);
+    expect(await prisma.fplLadCaptainRun.findUniqueOrThrow({ where: { event: 12 } })).toMatchObject({
+      status: 'picked',
+      source: 'auto',
+      playerId: HARVEY,
+    });
+    expect(sentTo('https://push.test/en')).toHaveLength(1);
+
+    // After the auto pick, a PUT with another player (or "not picked yet") keeps Alfie's pick; nothing is manual.
+    for (const playerId of [SAKA, null]) {
+      const again = await app.inject({
+        method: 'PUT',
+        url: '/v1/admin/captain-battle',
+        headers: bearer(admin),
+        payload: {
+          event: 12,
+          entries: [{ label: 'Lad 2', source: 'player', playerId, kind: 'fpl_lad', tag: null }],
+        },
+      });
+      expect(again.statusCode, again.body).toBe(200);
+      expect(await fplLadPlayer(12)).toBe(HARVEY);
+    }
+    // Omitting the row keeps the auto pick too.
+    const omitted = await app.inject({
+      method: 'PUT',
+      url: '/v1/admin/captain-battle',
+      headers: bearer(admin),
+      payload: { event: 12, entries: [] },
+    });
+    expect(omitted.statusCode, omitted.body).toBe(200);
+    expect(await fplLadPlayer(12)).toBe(HARVEY);
+    expect((await prisma.fplLadCaptainRun.findUniqueOrThrow({ where: { event: 12 } })).status).toBe('picked');
+    const editor = await app.inject({
+      method: 'GET',
+      url: '/v1/admin/captain-battle',
+      headers: bearer(admin),
+    });
+    expect(editor.json().entries.find((e: { kind: string }) => e.kind === 'fpl_lad')).toMatchObject({
+      source: 'player',
+      playerId: HARVEY,
+    });
+    await ticksUntil(GW12_DEADLINE);
+    expect(alfie.calls).toHaveLength(1);
+    expect(await fplLadPlayer(12)).toBe(HARVEY);
+  });
+
+  it('automatic-only: a team linked to the FPL Lad row (source entry) is ignored, never even looked up', async () => {
+    await boot();
+    const { admin } = await audience();
+    // 999 is no FPL team: it would be a 400 if the row were validated.
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/v1/admin/captain-battle',
+      headers: bearer(admin),
+      payload: {
+        event: 12,
+        entries: [{ label: 'Lad', source: 'entry', entryId: 999, kind: 'fpl_lad', tag: null }],
+      },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json().entries).toContainEqual({
+      label: 'Lad',
+      kind: 'fpl_lad',
+      tag: null,
+      source: 'player',
+      playerId: null,
+    });
+    const row = (
+      await prisma.captainBattle.findUniqueOrThrow({ where: { event: 12 }, include: { entries: true } })
+    ).entries.find((e) => e.kind === 'FPL_LAD');
+    expect(row).toMatchObject({ source: 'PLAYER', playerId: null, entryId: null });
+    expect(await prisma.fplLadCaptainRun.findUnique({ where: { event: 12 } })).toBeNull();
+    setNow(ASK_AT);
+    await app.jobs.run('fpl_lad_captain', { force: true });
+    expect(await fplLadPlayer(12)).toBe(HARVEY);
+  });
+
+  it('a legacy admin pick (run "manual", saved before the rule) no longer blocks the job or "ask now"', async () => {
+    await boot();
+    const { admin } = await audience();
+    await prisma.captainBattle.create({
+      data: {
+        event: 12,
+        entries: { create: [{ order: 0, label: 'Lad', kind: 'FPL_LAD', source: 'PLAYER', playerId: SAKA }] },
+      },
+    });
+    await prisma.fplLadCaptainRun.create({
+      data: { event: 12, status: 'manual', source: 'admin', playerId: SAKA, updatedAt: new Date() },
+    });
+    // The admin card still reads the old row.
+    const card = await app.inject({
+      method: 'GET',
+      url: '/v1/admin/fpl-lad-captain',
+      headers: bearer(admin),
+    });
+    expect(card.statusCode, card.body).toBe(200);
+    expect(AdminFplLadCaptainSchema.parse(card.json()).lastRun).toMatchObject({ status: 'manual' });
+    // The editor shows no automatic pick yet, not the admin's player.
+    const editor = await app.inject({
+      method: 'GET',
+      url: '/v1/admin/captain-battle',
+      headers: bearer(admin),
+    });
+    expect(editor.json().entries.find((e: { kind: string }) => e.kind === 'fpl_lad')).toMatchObject({
+      playerId: null,
+    });
+
+    alfie.steps = ['Saka (ARS)'];
     const ask = await app.inject({
       method: 'POST',
       url: '/v1/admin/fpl-lad-captain/ask',
       headers: bearer(admin),
-      payload: { notify: true },
+      payload: {},
     });
-    expect(ask.statusCode).toBe(200);
+    expect(ask.statusCode, ask.body).toBe(200);
+    expect(alfie.calls).toHaveLength(1);
     expect(AdminFplLadCaptainSchema.parse(ask.json()).lastRun).toMatchObject({
-      status: 'manual',
+      status: 'picked',
       playerId: SAKA,
     });
-    expect(alfie.calls).toHaveLength(0);
-    expect(await fplLadPlayer(12)).toBe(SAKA);
+
+    // A legacy manual pick that differs is replaced by the job in the window.
+    await prisma.fplLadCaptainRun.update({
+      where: { event: 12 },
+      data: { status: 'manual', source: 'admin' },
+    });
+    alfie.steps = ['Barnes (NEW)'];
+    setNow(ASK_AT);
+    await app.jobs.run('fpl_lad_captain', { force: true });
+    expect(alfie.calls).toHaveLength(2);
+    expect(await fplLadPlayer(12)).toBe(HARVEY);
+    expect(await prisma.fplLadCaptainRun.findUniqueOrThrow({ where: { event: 12 } })).toMatchObject({
+      status: 'picked',
+      source: 'auto',
+    });
   });
 
-  it('a pick saved directly in the battle (pre-feature) counts as the admin’s', async () => {
+  it('a player saved directly in the FPL Lad row (no run) is replaced by the job, or cleared on a failed ask', async () => {
     await boot();
     await audience();
     await prisma.captainBattle.create({
@@ -527,46 +656,29 @@ describe('job fpl_lad_captain', () => {
         entries: { create: [{ order: 0, label: 'Lad', kind: 'FPL_LAD', source: 'PLAYER', playerId: SAKA }] },
       },
     });
+    alfie.steps = [new Error('upstream down'), 'Barnes (NEW)'];
     setNow(ASK_AT);
     await app.jobs.run('fpl_lad_captain', { force: true });
-    expect(alfie.calls).toHaveLength(0);
-    expect(await prisma.fplLadCaptainRun.findUnique({ where: { event: 12 } })).toMatchObject({
-      status: 'manual',
-    });
+    expect(alfie.calls).toHaveLength(1);
+    expect(await fplLadPlayer(12)).toBeNull();
+    expect((await prisma.fplLadCaptainRun.findUniqueOrThrow({ where: { event: 12 } })).status).toBe(
+      'pending',
+    );
+    await ticksUntil(ASK_AT + 6 * MINUTE);
+    expect(await fplLadPlayer(12)).toBe(HARVEY);
   });
 
-  it('an admin edit after the auto pick stands; a stale editor ("not picked yet") keeps the auto pick', async () => {
+  it('a legacy "manual" run after the deadline is left alone (no give-up push)', async () => {
     await boot();
-    const { admin } = await audience();
-    setNow(ASK_AT);
-    await app.jobs.run('fpl_lad_captain', { force: true });
-    expect(await fplLadPlayer(12)).toBe(HARVEY);
-
-    const save = (playerId: number | null) =>
-      app.inject({
-        method: 'PUT',
-        url: '/v1/admin/captain-battle',
-        headers: bearer(admin),
-        payload: {
-          event: 12,
-          entries: [{ label: 'Lad', source: 'player', playerId, kind: 'fpl_lad', tag: null }],
-        },
-      });
-    expect((await save(null)).statusCode).toBe(200);
-    expect(await fplLadPlayer(12)).toBe(HARVEY);
-    expect((await prisma.fplLadCaptainRun.findUniqueOrThrow({ where: { event: 12 } })).status).toBe('picked');
-    // Re-saving the editor unchanged keeps it automatic.
-    expect((await save(HARVEY)).statusCode).toBe(200);
-    expect((await prisma.fplLadCaptainRun.findUniqueOrThrow({ where: { event: 12 } })).status).toBe('picked');
-
-    expect((await save(SAKA)).statusCode).toBe(200);
-    expect(await prisma.fplLadCaptainRun.findUniqueOrThrow({ where: { event: 12 } })).toMatchObject({
-      status: 'manual',
-      playerId: SAKA,
+    await audience();
+    await prisma.fplLadCaptainRun.create({
+      data: { event: 12, status: 'manual', source: 'admin', playerId: SAKA, updatedAt: new Date() },
     });
-    await ticksUntil(GW12_DEADLINE);
-    expect(alfie.calls).toHaveLength(1);
-    expect(await fplLadPlayer(12)).toBe(SAKA);
+    setNow(GW12_DEADLINE + MINUTE);
+    await app.jobs.run('fpl_lad_captain', { force: true });
+    expect(alfie.calls).toHaveLength(0);
+    expect(push.sent).toHaveLength(0);
+    expect((await prisma.fplLadCaptainRun.findUniqueOrThrow({ where: { event: 12 } })).status).toBe('manual');
   });
 
   it('disabled: never asks', async () => {

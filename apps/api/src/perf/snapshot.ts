@@ -21,8 +21,13 @@ const HOUR = 60 * MINUTE;
 
 /** Object key (MediaStore, private: mediaCacheControl no-store; vercel.json 404s /media/snapshots/). */
 export const SNAPSHOT_KEY = 'snapshots/app-state.json.enc';
-/** Bump when the snapshot's shape changes: an older/newer snapshot is then ignored (DB warm-up instead). */
-export const SNAPSHOT_VERSION = 2;
+/**
+ * Bump when the snapshot's shape changes: an older/newer snapshot is then ignored (DB warm-up instead). Also bumped
+ * when a data-only migration rewrites rows the snapshot holds (the shape fingerprint can't see it): 3 = migration
+ * 20261225120000_fpl_lad_captain_auto_only cleared the FPL Lad captain an admin chose (the cached battle and the
+ * fpl_lad_captain job state must not come back from the old snapshot).
+ */
+export const SNAPSHOT_VERSION = 3;
 /** An older snapshot is ignored. */
 export const SNAPSHOT_MAX_AGE_MS = 24 * HOUR;
 /** While running, the snapshot is rewritten at most this often, and only when something in it changed. */

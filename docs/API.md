@@ -319,8 +319,10 @@ docs/INTEGRATIONS.md §7). Contract: `packages/shared/src/fplLadCaptain.ts`.
 | POST   | `/v1/admin/fpl-lad-captain/ask` | 🛡    | `AdminFplLadCaptainAskBody`    | `AdminFplLadCaptain` (after the attempt) · 409 no GW ahead |
 
 - The guest token is never returned: only `hasGuestToken`. `lastRun` is the latest GW's run: `pending` (being
-  retried), `picked`, `manual` (an admin's pick, never overwritten) or `failed` (the admins were pushed).
+  retried), `picked` or `failed` (the admins were pushed). `manual` only appears on rows from before Dec 2026, when
+  admins could pick FPL Lad's captain by hand; no new run gets it and it never blocks the automatic pick.
 - **Ask now** asks for the next GW (deadline ahead) at once and uses one FPL Lad credit. `notify` (default false)
   also pushes the fans, once per GW.
-- `PUT /v1/admin/captain-battle` records an FPL Lad player or linked team that differs from the automatic pick as
-  the admin's (`manual`). A "not picked yet" FPL Lad row for a GW with an automatic pick keeps the automatic pick.
+- The FPL Lad captain is automatic only. `PUT /v1/admin/captain-battle` ignores the player / linked team sent for
+  the `fpl_lad` row (only its label and tag are the admin's) and always stores the GW's automatic pick, or "not
+  picked yet". `GET` returns that row the same way.

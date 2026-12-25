@@ -260,9 +260,13 @@ describe('GET /v1/captain-battle: permanent rows and tags', () => {
   });
 
   it('a saved fpl_lad row is a normal row; both permanent rows missing are both virtual (default labels)', async () => {
+    // Its captain is Alfie's automatic pick (an admin can't choose it): the editor's playerId is ignored.
+    await prisma.fplLadCaptainRun.create({
+      data: { event: 9, status: 'picked', source: 'auto', playerId: 2, updatedAt: new Date() },
+    });
     await put({
       event: 9,
-      entries: [{ label: 'הקפטן של FPL Lad', source: 'player', playerId: 2, kind: 'fpl_lad', tag: 'Lad' }],
+      entries: [{ label: 'הקפטן של FPL Lad', source: 'player', playerId: 3, kind: 'fpl_lad', tag: 'Lad' }],
     });
     let battle = await getLive();
     expect(battle.rows.map((r) => [r.kind, r.tag, r.playerId, r.captainPoints])).toEqual([

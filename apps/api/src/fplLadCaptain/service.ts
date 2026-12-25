@@ -1,20 +1,17 @@
 import {
   AdminFplLadCaptainSchema,
   FplLadCaptainRunStatusSchema,
+  FplPlayerIdSchema,
   type AdminFplLadCaptain,
   type Bootstrap,
+  type FplPlayerId,
   type Gameweek,
   type GameweekInfo,
 } from '@fant/shared';
 import type { FplLadCaptainConfig, FplLadCaptainRun, Prisma, PrismaClient } from '@prisma/client';
 import type { FastifyBaseLogger } from 'fastify';
 import type { AppContext } from '../context.js';
-import {
-  battleLockKey,
-  fplLadPickOf,
-  invalidateCaptainCaches,
-  setPermanentPlayer,
-} from '../communityCaptain/service.js';
+import { battleLockKey, invalidateCaptainCaches, setPermanentPlayer } from '../communityCaptain/service.js';
 import { PUSH_ICON } from '../news/pushNews.js';
 import { fplLadCaptainFailedCopy, fplLadCaptainPickedCopy } from '../push/copy.js';
 import { notify } from '../push/notify.js';
@@ -27,7 +24,12 @@ import { matchCaptain } from './match.js';
  * app's own FPL Lad guest account — who the best captain for the coming GW is, matches the answer to a bootstrap
  * player and sets it as the FPL Lad captain of that GW's captain battle; every user is pushed "Alfie picked his GW
  * captain!". A failure (upstream error, out of credits, no / ambiguous match) is retried every 5 minutes until 10
- * minutes before the deadline, then the admins are pushed once to pick by hand. An admin's own pick always wins.
+ * minutes before the deadline, then the admins are pushed once (they can "ask now").
+ *
+ * The FPL Lad captain is automatic-only (owner's rule, Dec 2026): an admin can't choose it in the battle editor
+ * (PUT /v1/admin/captain-battle stores this pick, or "not picked yet", whatever the body says), and whatever the FPL
+ * Lad row holds is overwritten by the next pick. Legacy "manual" runs (an admin's pick from before that rule) are
+ * read without error and don't stop the job.
  */
 
 const MINUTE = 60_000;
@@ -46,8 +48,8 @@ export const ADMIN_BATTLE_URL = '/admin/?card=battle';
 export const pickedDedupeKey = (event: number) => `fpl_lad_captain:${event}:picked`;
 export const failedDedupeKey = (event: number) => `fpl_lad_captain:${event}:failed`;
 
-/** Who set the GW's FPL Lad captain: the job, an admin's "ask now", or an admin by hand in the battle editor. */
-export type RunSource = 'auto' | 'admin_ask' | 'admin';
+/** Who had Alfie pick the GW's FPL Lad captain: the job or an admin's "ask now" (legacy rows may say "admin"). */
+export type RunSource = 'auto' | 'admin_ask';
 
 const CONFIG_ID = 1;
 
@@ -88,6 +90,15 @@ export function dueEventOf(
         return !done.has(e.id) && nowMs >= deadline - ASK_BEFORE_MS && nowMs < deadline + LATE_MS;
       }) ?? null
   );
+}
+
+/** GW `event`'s automatic FPL Lad captain (Alfie's matched answer), or null while there is none. */
+export async function fplLadAutoPickOf(db: Db, event: number): Promise<FplPlayerId | null> {
+  const run = await db.fplLadCaptainRun.findUnique({
+    where: { event },
+    select: { status: true, playerId: true },
+  });
+  return run?.status === 'picked' && run.playerId !== null ? FplPlayerIdSchema.parse(run.playerId) : null;
 }
 
 const iso = (d: Date | null) => (d === null ? null : d.toISOString());
@@ -137,7 +148,6 @@ export interface AttemptOptions {
 /** What one attempt for a GW came to. `settled` = nothing more for the job to do for this GW. */
 export type AttemptOutcome =
   | { kind: 'picked'; settled: true; playerId: number; playerName: string }
-  | { kind: 'manual'; settled: true }
   | { kind: 'already'; settled: true; status: string }
   | { kind: 'disabled'; settled: boolean }
   | { kind: 'failed'; settled: boolean; error: string; gaveUp: boolean };
@@ -161,7 +171,7 @@ function playerLabel(bootstrap: Pick<Bootstrap, 'teams'>, p: { webName: string; 
 }
 
 /**
- * One attempt for GW `gw`: checks for an admin pick, asks Alfie, matches and assigns. The job calls it inside the
+ * One attempt for GW `gw`: asks Alfie, matches and assigns (overwriting whatever the FPL Lad row holds). The job calls it inside the
  * window (and gives up 10 minutes before the deadline); an admin's "ask now" calls it for the next GW at any time.
  */
 export async function attemptForEvent(
@@ -181,11 +191,13 @@ export async function attemptForEvent(
   let run = await prisma.fplLadCaptainRun.findUnique({ where: { event } });
 
   if (isJob && run !== null) {
-    // The job's own pick, an admin pick, or a give-up are final; an admin's "ask now" is re-asked in the window.
+    // The job's own pick or a give-up are final; an admin's "ask now" is re-asked in the window. A legacy "manual"
+    // run (an admin's hand pick from before the captain became automatic-only) doesn't stop the job before the
+    // deadline; after it, it is left alone (no give-up push for a GW that had a captain).
     if (
-      run.status === 'manual' ||
       run.status === 'failed' ||
-      (run.status === 'picked' && run.source === 'auto')
+      (run.status === 'picked' && run.source === 'auto') ||
+      (run.status === 'manual' && nowMs >= deadline)
     ) {
       if (run.status === 'picked' && options.notifyUsers && run.usersNotifiedAt === null) {
         await pushUsers(app, run.event);
@@ -194,17 +206,10 @@ export async function attemptForEvent(
       return { kind: 'already', settled: true, status: run.status };
     }
   }
-  if (!isJob && run?.status === 'manual') return { kind: 'manual', settled: true };
 
   if (!config.enabled && isJob) return { kind: 'disabled', settled: nowMs >= deadline };
 
-  // Admin wins: a FPL Lad captain set for this GW that isn't our own pick is an admin's.
   const bootstrap = await app.fpl.getBootstrap();
-  const current = await fplLadPickOf(prisma, event);
-  if (current.isSet && !(run?.status === 'picked' && current.playerId === run.playerId)) {
-    await markManual(prisma, event, current.playerId, bootstrap, now);
-    return { kind: 'manual', settled: true };
-  }
 
   if (isJob) {
     const attempts = run?.attempts ?? 0;
@@ -267,19 +272,11 @@ export async function attemptForEvent(
 
   if (matched !== null) {
     const player = matched;
-    const applied = await prisma.$transaction(async (tx) => {
+    await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${battleLockKey(event)})`;
       const inTx = await tx.fplLadCaptainRun.findUnique({ where: { event } });
-      if (inTx?.status === 'manual') return false;
-      const set = await setPermanentPlayer(
-        tx,
-        'FPL_LAD',
-        event as Gameweek,
-        player.id,
-        now,
-        (cur) => !cur.isSet || (inTx?.status === 'picked' && cur.playerId === inTx.playerId),
-      );
-      if (!set.applied) return false;
+      // The FPL Lad row is the job's alone: whatever it holds (a pre-rule admin pick included) is replaced.
+      await setPermanentPlayer(tx, 'FPL_LAD', event as Gameweek, player.id, now, () => true);
       await upsertRun(tx, event, {
         status: 'picked',
         source,
@@ -291,14 +288,7 @@ export async function attemptForEvent(
         creditsBalance: credits ?? null,
         lastError: null,
       });
-      return true;
     });
-    if (!applied) {
-      // An admin pick landed meanwhile: it wins.
-      const latest = await fplLadPickOf(prisma, event);
-      await markManual(prisma, event, latest.playerId, bootstrap, now);
-      return { kind: 'manual', settled: true };
-    }
     invalidateCaptainCaches(app);
     options.log.info({ event, playerId: player.id, source }, 'FPL Lad captain picked');
     if (options.notifyUsers) await pushUsers(app, event);
@@ -315,17 +305,20 @@ export async function attemptForEvent(
     ...(credits === undefined ? {} : { creditsBalance: credits }),
     lastError: error,
   };
-  run =
-    run?.status === 'picked'
-      ? // A re-ask that failed keeps the captain already set from an earlier answer.
-        await prisma.fplLadCaptainRun.update({ where: { event }, data: attempt })
-      : await upsertRun(prisma, event, {
-          status: 'pending',
-          source,
-          playerId: null,
-          playerName: null,
-          ...attempt,
-        });
+  if (run?.status === 'picked') {
+    // A re-ask that failed keeps the captain already set from an earlier answer.
+    run = await prisma.fplLadCaptainRun.update({ where: { event }, data: attempt });
+  } else {
+    run = await upsertRun(prisma, event, {
+      status: 'pending',
+      source,
+      playerId: null,
+      playerName: null,
+      ...attempt,
+    });
+    // No automatic pick yet: a captain the FPL Lad row still holds (an admin's, from before the rule) isn't shown.
+    if (await clearFplLadRow(prisma, event)) invalidateCaptainCaches(app);
+  }
   if (isJob && nowMs + RETRY_EVERY_MS > giveUpAt) return closeWindow(app, run, event, error, options, now);
   return { kind: 'failed', settled: false, error, gaveUp: false };
 }
@@ -361,24 +354,22 @@ function upsertRun(db: Db, event: number, data: RunFields): Promise<FplLadCaptai
   return db.fplLadCaptainRun.upsert({ where: { event }, update: data, create: { event, ...data } });
 }
 
-/** Records that an admin set GW `event`'s FPL Lad captain by hand (the automatic pick then leaves it alone). */
-export async function markManual(
-  db: Db,
-  event: number,
-  playerId: number | null,
-  bootstrap: Pick<Bootstrap, 'players' | 'teams'> | null,
-  now: Date,
-): Promise<void> {
-  const player = playerId === null ? undefined : bootstrap?.players.find((p) => p.id === playerId);
-  const data = {
-    status: 'manual',
-    source: 'admin',
-    playerId,
-    playerName: player === undefined || bootstrap === null ? null : playerLabel(bootstrap, player),
-    lastError: null,
-    updatedAt: now,
-  };
-  await db.fplLadCaptainRun.upsert({ where: { event }, update: data, create: { event, ...data } });
+/** Empties GW `event`'s FPL Lad row ("not picked yet") if it holds a player or team. True when it changed. */
+async function clearFplLadRow(prisma: PrismaClient, event: number): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${battleLockKey(event)})`;
+    // Re-checked under the lock: an "ask now" may have picked meanwhile.
+    if ((await fplLadAutoPickOf(tx, event)) !== null) return false;
+    const { count } = await tx.captainBattleEntry.updateMany({
+      where: {
+        kind: 'FPL_LAD',
+        battle: { event },
+        OR: [{ source: 'ENTRY' }, { playerId: { not: null } }],
+      },
+      data: { source: 'PLAYER', playerId: null, entryId: null },
+    });
+    return count > 0;
+  });
 }
 
 async function giveUp(app: AppContext, event: number, error: string, now: Date): Promise<void> {

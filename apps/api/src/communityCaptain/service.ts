@@ -98,11 +98,6 @@ export async function communityPickOf(db: Db, event: number): Promise<CommunityP
   return permanentPickOf(db, event, 'COMMUNITY');
 }
 
-/** The FPL Lad row of the battle saved for exactly `event` (same shape as the community one). */
-export async function fplLadPickOf(db: Db, event: number): Promise<CommunityPick> {
-  return permanentPickOf(db, event, 'FPL_LAD');
-}
-
 async function permanentPickOf(db: Db, event: number, kind: PermanentDbKind): Promise<CommunityPick> {
   const battle = await db.captainBattle.findUnique({
     where: { event },
@@ -173,14 +168,26 @@ export async function setPermanentPlayer(
       orderBy: { event: 'desc' },
       include: { entries: { orderBy: { order: 'asc' } } },
     });
-    const rows = (earlier?.entries ?? []).map((e) => ({
-      label: e.label,
-      kind: e.kind,
-      tag: e.tag,
-      source: e.source,
-      entryId: e.entryId,
-      playerId: e.kind !== 'CUSTOM' && e.source === 'PLAYER' ? null : e.playerId,
-    }));
+    const rows = (earlier?.entries ?? []).map((e) =>
+      // The FPL Lad captain is automatic-only: its row never carries a team link (nor a player) into a new GW.
+      e.kind === 'FPL_LAD'
+        ? {
+            label: e.label,
+            kind: e.kind,
+            tag: e.tag,
+            source: 'PLAYER' as const,
+            entryId: null,
+            playerId: null,
+          }
+        : {
+            label: e.label,
+            kind: e.kind,
+            tag: e.tag,
+            source: e.source,
+            entryId: e.entryId,
+            playerId: e.kind !== 'CUSTOM' && e.source === 'PLAYER' ? null : e.playerId,
+          },
+    );
     for (const permanent of ['FPL_LAD', 'COMMUNITY'] as const) {
       if (rows.some((r) => r.kind === permanent)) continue;
       rows.unshift({

@@ -340,16 +340,16 @@ function fplLadCaptainPickedCopyText(locale: Locale, gameweek: number): PushText
 }
 export const fplLadCaptainPickedCopy = rtlCopy(fplLadCaptainPickedCopyText);
 
-/** Admins: no usable answer from Alfie by 10 minutes before the deadline — pick the FPL Lad captain by hand. */
+/** Admins: no usable answer from Alfie by 10 minutes before the deadline — they can ask again ("ask now"). */
 function fplLadCaptainFailedCopyText(locale: Locale, gameweek: number): PushText {
   return locale === 'he'
     ? {
         title: `⚠️ הקפטן של FPL Lad לא נבחר (מחזור ${gameweek})`,
-        body: 'לא הצלחנו לקבל קפטן מאלפי. בחרו את הקפטן של FPL Lad ידנית בקרב הקפטנים.',
+        body: 'לא הצלחנו לקבל קפטן מאלפי. אפשר לשאול אותו שוב מכרטיס הקפטן של FPL Lad בניהול.',
       }
     : {
         title: `⚠️ FPL Lad captain not picked (GW${gameweek})`,
-        body: "Couldn't get a captain from Alfie. Pick the FPL Lad captain by hand in the Captain Battle.",
+        body: "Couldn't get a captain from Alfie. You can ask him again from the FPL Lad captain card in Admin.",
       };
 }
 export const fplLadCaptainFailedCopy = rtlCopy(fplLadCaptainFailedCopyText);

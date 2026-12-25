@@ -42,6 +42,7 @@ import {
   ChevronDownIcon,
   ClockIcon,
   CloseIcon,
+  CrownIcon,
   GlobeIcon,
   PlusIcon,
   SearchIcon,
@@ -698,7 +699,7 @@ function BattleForm({
   const [rows, setRows] = useState<BattleRowDraft[]>(initialRows);
   const [picking, setPicking] = useState<number | null>(null);
   const [sharing, setSharing] = useState(false);
-  // Permanent rows (community / FPL Lad) the admin picked a player for in this session.
+  // The community row, once the admin picked a player for it in this session (FPL Lad's pick is automatic).
   const [touched, setTouched] = useState<ReadonlySet<number>>(new Set());
   const carried = isDefault ? null : initialEvent;
   const [error, setError] = useState<string | null>(null);
@@ -727,16 +728,21 @@ function BattleForm({
     const parsed = CaptainBattleConfigSchema.safeParse({
       event: ev.data,
       entries: rows.map((r) =>
-        r.source === 'player'
+        // FPL Lad is always a "player" row (even one stored linked to a team before Alfie picked it automatically).
+        r.source === 'player' || r.kind === 'fpl_lad'
           ? {
               source: 'player',
               label: r.label,
               kind: r.kind,
               tag: normalizeTag(r.tag),
-              // Permanent rows may be saved "not picked yet" (null); a custom row without a player is invalid.
-              playerId: isPermanentKind(r.kind)
-                ? permanentPickForSave(r.playerId, touched.has(r.uid), ev.data, carried)
-                : (r.playerId ?? undefined),
+              // FPL Lad: Alfie picks it automatically — sent back exactly as loaded (the server ignores it anyway).
+              // Community may be saved "not picked yet" (null); a custom row without a player is invalid.
+              playerId:
+                r.kind === 'fpl_lad'
+                  ? r.playerId
+                  : r.kind === 'community'
+                    ? permanentPickForSave(r.playerId, touched.has(r.uid), ev.data, carried)
+                    : (r.playerId ?? undefined),
             }
           : {
               source: 'entry',
@@ -785,7 +791,7 @@ function BattleForm({
           hint={
             rows.some(
               (r) =>
-                isPermanentKind(r.kind) &&
+                r.kind === 'community' &&
                 r.playerId !== null &&
                 permanentPickForSave(r.playerId, touched.has(r.uid), Number(event) || null, carried) === null,
             )
@@ -796,20 +802,30 @@ function BattleForm({
           onChange={(e) => setEvent(e.target.value.replace(/[^\d]/g, '').slice(0, 2))}
         />
         <ol className="flex flex-col gap-2">
-          {rows.map((r, i) => (
-            <BattleRowEditor
-              key={r.uid}
-              row={r}
-              position={i}
-              pinned={rows.filter((x) => isPermanentKind(x.kind)).length}
-              count={rows.length}
-              index={index}
-              onChange={(patch) => update(r.uid, patch)}
-              onMove={(d) => move(i, d)}
-              onRemove={() => setRows((rs) => rs.filter((x) => x.uid !== r.uid))}
-              onPick={() => setPicking(r.uid)}
-            />
-          ))}
+          {rows.map((r, i) =>
+            r.kind === 'fpl_lad' ? (
+              <FplLadRow
+                key={r.uid}
+                row={r}
+                position={i}
+                index={index}
+                onChange={(patch) => update(r.uid, patch)}
+              />
+            ) : (
+              <BattleRowEditor
+                key={r.uid}
+                row={r}
+                position={i}
+                pinned={rows.filter((x) => isPermanentKind(x.kind)).length}
+                count={rows.length}
+                index={index}
+                onChange={(patch) => update(r.uid, patch)}
+                onMove={(d) => move(i, d)}
+                onRemove={() => setRows((rs) => rs.filter((x) => x.uid !== r.uid))}
+                onPick={() => setPicking(r.uid)}
+              />
+            ),
+          )}
         </ol>
         <Button
           variant="secondary"
@@ -861,7 +877,8 @@ function BattleForm({
         index={index}
         onClose={() => setPicking(null)}
         onPick={(id) => {
-          if (picking !== null) {
+          // Only community / custom rows open the picker (FPL Lad has none).
+          if (picking !== null && rows.find((r) => r.uid === picking)?.kind !== 'fpl_lad') {
             update(picking, { playerId: id });
             setTouched((t0) => new Set(t0).add(picking));
           }
@@ -903,7 +920,7 @@ function BattleRowEditor({
       mine: t.liveAction.mine,
       community: t.liveAction.kindCommunity,
       linkedTeam: t.liveAction.linkedTeam,
-    }) ?? (r.kind === 'fpl_lad' ? t.liveAction.fplLadAlt : '—');
+    }) ?? '—';
   return (
     <li
       className="flex flex-col gap-2 rounded-xl border border-line bg-surface-2 p-3"
@@ -979,6 +996,95 @@ function BattleRowEditor({
         data-testid="battle-tag"
       />
     </li>
+  );
+}
+
+/**
+ * The FPL Lad permanent row. Its captain is Alfie's automatic pick (Admin → Settings → "Ask Alfie (FPL Lad)" →
+ * FplLadCaptainSection), so there is no player picker, no Team ID and no clear here: only the pick the saved battle
+ * has (or "not picked yet"), read-only. The label and the tag stay editable.
+ */
+function FplLadRow({
+  row: r,
+  position: i,
+  index,
+  onChange,
+}: {
+  row: BattleRowDraft;
+  position: number;
+  index: FplIndex;
+  onChange(patch: Partial<BattleRowDraft>): void;
+}) {
+  const { t } = useI18n();
+  const player = r.playerId ? index.players.get(r.playerId) : undefined;
+  const team = player ? index.teams.get(player.teamId) : undefined;
+  return (
+    <li
+      className="flex flex-col gap-2 rounded-xl border border-line bg-surface-2 p-3"
+      data-battle-kind={r.kind}
+    >
+      <div className="flex items-center gap-1">
+        <span className="me-1 text-sm font-bold text-muted tabular">{i + 1}</span>
+        <input
+          aria-label={t.admin.label}
+          placeholder={t.admin.labelPlaceholder}
+          maxLength={40}
+          dir="auto"
+          value={r.label}
+          onChange={(e) => onChange({ label: e.target.value })}
+          className="min-h-11 min-w-0 flex-1 rounded-lg border border-line bg-surface px-3 text-start text-base text-ink focus:border-primary focus:outline-none"
+        />
+        <Badge tone="accent" className="shrink-0">
+          {t.admin.permanent}
+        </Badge>
+      </div>
+      <div
+        className="flex min-h-11 items-center gap-2 rounded-lg border border-line bg-surface px-3"
+        data-testid="fpl-lad-pick"
+        data-picked={player ? 'true' : 'false'}
+      >
+        <CrownIcon size={18} className="shrink-0 text-primary" />
+        <span
+          dir="auto"
+          className={cx('name-start flex-1 truncate', player ? 'font-semibold text-ink' : 'text-muted')}
+        >
+          {player ? player.webName : t.admin.fplLadNotPicked}
+        </span>
+        {player && (
+          <span className="shrink-0 text-xs text-muted">
+            {team?.shortName} · {t.positions[player.position]}
+          </span>
+        )}
+      </div>
+      <p className="text-sm text-muted">{t.admin.fplLadAuto}</p>
+      <button
+        type="button"
+        onClick={revealAlfieCaptain}
+        className="min-h-11 self-start text-start text-sm font-semibold text-primary underline underline-offset-2"
+        data-testid="fpl-lad-settings"
+      >
+        {t.admin.fplLadSettings}
+      </button>
+      <TextField
+        label={t.admin.tag}
+        maxLength={MAX_TAG_LENGTH}
+        dir="auto"
+        placeholder={fmt(t.admin.tagDefault, { tag: t.liveAction.fplLadAlt })}
+        value={r.tag}
+        onChange={(e) => onChange({ tag: e.target.value })}
+        data-testid="battle-tag"
+      />
+    </li>
+  );
+}
+
+/** Open the "Ask Alfie (FPL Lad)" settings card (same page) and bring Alfie's automatic captain section into view. */
+function revealAlfieCaptain() {
+  const card = document.querySelector<HTMLElement>('[data-card="settings.assistant"]');
+  if (!card) return;
+  if (card.dataset.open !== 'true') card.querySelector<HTMLButtonElement>('button[aria-expanded]')?.click();
+  window.requestAnimationFrame(() =>
+    (card.querySelector('[data-testid="alfie-captain"]') ?? card).scrollIntoView({ block: 'start' }),
   );
 }
 

@@ -4,7 +4,7 @@ import { FplEntryIdSchema, FplPlayerIdSchema, GameweekSchema } from './ids.js';
 /**
  * FPL Lad auto captain: 2 hours before each deadline the API asks FPL Lad's "Alfie" (through the app's own FPL Lad
  * guest account) who the best captain for the coming GW is, matches the answer to an FPL player and sets it as the
- * FPL Lad captain of that GW's captain battle — no admin involved. An admin's own pick for the GW always wins.
+ * FPL Lad captain of that GW's captain battle — no admin involved. Admins cannot pick it by hand.
  */
 
 const iso = () => z.string().check(z.iso.datetime({ offset: true }));
@@ -14,9 +14,9 @@ export const FplLadCaptainRunStatusSchema = z.enum([
   'pending',
   /** Alfie's answer was matched and set as the FPL Lad captain automatically. */
   'picked',
-  /** An admin set the FPL Lad captain for this GW by hand: the automatic pick never overwrites it. */
+  /** Legacy (before Dec 2026, when admins could pick by hand): read-only, never written, never blocks the automatic pick. */
   'manual',
-  /** No usable answer by 10 minutes before the deadline: the admins were pushed to pick by hand. */
+  /** No usable answer by 10 minutes before the deadline: the admins were pushed to ask again. */
   'failed',
 ]);
 export type FplLadCaptainRunStatus = z.infer<typeof FplLadCaptainRunStatusSchema>;

@@ -264,14 +264,18 @@ describe('GET /v1/captain-battle', () => {
       ["Dor's team", 'entry', 777],
       ['FPL Lad', 'player', null],
     ]);
-    // Saving it creates GW10's battle, shown at once.
+    // Saving it creates GW10's battle, shown at once. The FPL Lad captain is automatic-only: the player the
+    // editor sends for it is ignored, Alfie's pick for GW10 (if any) is stored.
+    await prisma.fplLadCaptainRun.create({
+      data: { event: 10, status: 'picked', source: 'auto', playerId: 1, updatedAt: new Date() },
+    });
     const res = await app.inject({
       method: 'PUT',
       url: '/v1/admin/captain-battle',
       headers: bearer(token),
       payload: {
         ...config,
-        entries: config.entries.map((e) => (e.kind === 'fpl_lad' ? { ...e, playerId: 1 } : e)),
+        entries: config.entries.map((e) => (e.kind === 'fpl_lad' ? { ...e, playerId: 3 } : e)),
       },
     });
     expect(res.statusCode).toBe(200);

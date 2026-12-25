@@ -529,7 +529,8 @@ function CaptainRow({
           // A hand-picked row the admin hasn't re-picked since FPL moved to this GW.
           <span className="flex min-w-0 flex-wrap items-center gap-x-2" data-testid="battle-not-picked">
             <span className="text-sm text-muted">{fmt(t.liveAction.notPickedYet, { event })}</span>
-            {isAdmin && (
+            {/* FPL Lad's captain is Alfie's automatic pick: there is nothing for an admin to pick. */}
+            {isAdmin && row.kind !== 'fpl_lad' && (
               <Link
                 href="/admin/?card=battle"
                 className="-my-2 inline-flex min-h-11 items-center text-xs font-bold text-primary underline-offset-2 hover:underline"

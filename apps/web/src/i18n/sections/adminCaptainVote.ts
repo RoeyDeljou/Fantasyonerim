@@ -53,7 +53,7 @@ export const adminCaptainVote = defineSection(
     votersNoTeam: 'בלי קבוצת FPL',
 
     permanentCleared:
-      'בשמירה למחזור אחר, בחירות קפטן הקהילה ו־FPL Lad שלא שונו יתנקו, כי הן שייכות למחזור אחד.',
+      'בשמירה למחזור אחר, הבחירה של קפטן הקהילה, אם לא שונתה, תתנקה, כי היא שייכת למחזור אחד.',
 
     // ----- share: the vote invitation -----
     modesLabel: 'סוג התמונה',
@@ -153,7 +153,7 @@ export const adminCaptainVote = defineSection(
     votersNoTeam: 'No FPL team',
 
     permanentCleared:
-      'The community and FPL Lad picks were cleared, because each belongs to a single gameweek.',
+      'Saving for another gameweek clears the community pick if you did not change it, because it belongs to a single gameweek.',
     modesLabel: 'Picture type',
     modeBattle: 'Captain Battle',
     modeVote: 'Vote',

@@ -4,9 +4,8 @@ import {
   CaptainBattleConfigSchema,
   ChangePasswordBodySchema,
   CreateAdminBodySchema,
-  FplPlayerIdSchema,
   GameweekSchema,
-  type Bootstrap,
+  type CaptainBattleEntryInput,
 } from '@fant/shared';
 import { mapWithConcurrency } from '@fant/fpl';
 import { Prisma, type PrismaClient } from '@prisma/client';
@@ -17,7 +16,7 @@ import type { Auth } from '../auth/session.js';
 import type { AppContext } from '../context.js';
 import { badRequest, conflict, notFound, unauthorized } from '../errors.js';
 import { battleLockKey } from '../communityCaptain/service.js';
-import { markManual } from '../fplLadCaptain/service.js';
+import { fplLadAutoPickOf } from '../fplLadCaptain/service.js';
 import { isFplNotFound } from '../fplErrors.js';
 import {
   derivedSocials,
@@ -120,40 +119,39 @@ export function adminRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth, p
       // from the latest battle like the board shows it — team-linked rows keep their team, the permanent rows start
       // "not picked yet", custom rows keep their player (the contract requires one). Saving creates that GW's battle.
       const shown = await ctx.hot.battleEvent(GameweekSchema.parse(battle.event));
-      if (shown <= config.event) return config;
+      const event = shown > config.event ? shown : config.event;
+      // The FPL Lad row always shows the automatic pick (Alfie's) for that GW, or "not picked yet": never a player
+      // or team an admin set before the captain became automatic-only.
+      const autoPick = await fplLadAutoPickOf(prisma, event);
       return serialize(
         CaptainBattleConfigSchema,
         {
-          event: shown,
-          entries: config.entries.map((e) =>
-            e.source === 'player' && e.kind !== 'custom' ? { ...e, playerId: null } : e,
-          ),
+          event,
+          entries: config.entries.map((e): CaptainBattleEntryInput => {
+            if (e.kind === 'fpl_lad') {
+              return { label: e.label, kind: e.kind, tag: e.tag, source: 'player', playerId: autoPick };
+            }
+            return event !== config.event && e.source === 'player' && e.kind !== 'custom'
+              ? { ...e, playerId: null }
+              : e;
+          }),
         },
         'CaptainBattleConfig',
       );
     });
 
     admin.put('/v1/admin/captain-battle', async (request) => {
-      const parsed = parseInput(CaptainBattleConfigSchema, request.body);
-      // An editor opened before the FPL Lad auto captain was set still says "not picked yet": keep the auto pick.
-      const auto = await prisma.fplLadCaptainRun.findUnique({ where: { event: parsed.event } });
-      const autoPlayerId =
-        auto?.status === 'picked' && auto.playerId !== null ? FplPlayerIdSchema.parse(auto.playerId) : null;
-      const body = {
-        ...parsed,
-        entries: parsed.entries.map((e) =>
-          autoPlayerId !== null && e.kind === 'fpl_lad' && e.source === 'player' && e.playerId === null
-            ? { ...e, playerId: autoPlayerId }
-            : e,
-        ),
-      };
-      const playerIds = body.entries.flatMap((e) =>
+      const body = parseInput(CaptainBattleConfigSchema, request.body);
+      // The FPL Lad captain is never the admin's to choose (owner's rule): it is always Alfie's automatic pick
+      // (fplLadCaptain/service.ts). Whatever the editor sent for that row's captain is ignored below; only its
+      // label / tag are the admin's. So its player / team is not validated either.
+      const editable = body.entries.filter((e) => e.kind !== 'fpl_lad');
+      const playerIds = editable.flatMap((e) =>
         e.source === 'player' && e.playerId !== null ? [e.playerId] : [],
       );
-      const entryIds = [...new Set(body.entries.flatMap((e) => (e.source === 'entry' ? [e.entryId] : [])))];
-      let bootstrap: Bootstrap | null = null;
+      const entryIds = [...new Set(editable.flatMap((e) => (e.source === 'entry' ? [e.entryId] : [])))];
       if (playerIds.length > 0) {
-        bootstrap = await ctx.fpl.getBootstrap();
+        const bootstrap = await ctx.fpl.getBootstrap();
         const known = new Set<number>(bootstrap.players.map((p) => p.id));
         const unknown = playerIds.filter((id) => !known.has(id));
         if (unknown.length > 0) throw badRequest(`Unknown player id(s): ${unknown.join(', ')}`);
@@ -174,8 +172,10 @@ export function adminRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth, p
 
       const now = ctx.clock.now();
       const battle = await prisma.$transaction(async (tx) => {
-        // Same lock as the automatic writers of this GW's battle (community vote, FPL Lad auto captain).
+        // Same lock as the automatic writers of this GW's battle (community vote, FPL Lad auto captain): the auto
+        // pick read here can't change before this save lands.
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(${battleLockKey(body.event)})`;
+        const autoPick = await fplLadAutoPickOf(tx, body.event);
         const saved = await tx.captainBattle.upsert({
           where: { event: body.event },
           update: { updatedAt: now },
@@ -189,26 +189,13 @@ export function adminRoutes(app: FastifyInstance, ctx: AppContext, auth: Auth, p
             label: e.label,
             kind: kindToDb(e.kind),
             tag: cleanTag(e.tag),
-            ...(e.source === 'entry'
-              ? { source: 'ENTRY' as const, entryId: e.entryId, playerId: null }
-              : { source: 'PLAYER' as const, playerId: e.playerId, entryId: null }),
+            ...(e.kind === 'fpl_lad'
+              ? { source: 'PLAYER' as const, playerId: autoPick, entryId: null }
+              : e.source === 'entry'
+                ? { source: 'ENTRY' as const, entryId: e.entryId, playerId: null }
+                : { source: 'PLAYER' as const, playerId: e.playerId, entryId: null }),
           })),
         });
-        // A FPL Lad captain the admin set (a player other than the auto pick, or a linked team) is the admin's:
-        // the FPL Lad auto captain never overwrites it.
-        const fplLad = body.entries.find((e) => e.kind === 'fpl_lad');
-        const run = await tx.fplLadCaptainRun.findUnique({ where: { event: body.event } });
-        if (fplLad !== undefined) {
-          if (fplLad.source === 'entry') {
-            await markManual(tx, body.event, null, bootstrap, now);
-          } else if (
-            fplLad.playerId !== null &&
-            !(run?.status === 'picked' && run.playerId === fplLad.playerId) &&
-            !(run?.status === 'manual' && run.playerId === fplLad.playerId)
-          ) {
-            await markManual(tx, body.event, fplLad.playerId, bootstrap, now);
-          }
-        }
         return tx.captainBattle.findUniqueOrThrow({
           where: { id: saved.id },
           include: { entries: { orderBy: { order: 'asc' } } },

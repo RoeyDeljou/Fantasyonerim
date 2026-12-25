@@ -1388,7 +1388,8 @@ async function journeys(browser) {
     await admin.getByLabel('League ID של הליגה הקלאסית').fill(DEMO.league);
     await admin.getByRole('button', { name: 'שמירת הליגה' }).click();
     await admin.getByText('Fantasyonerim League').first().waitFor();
-    // Default rows: community + FPL Lad (permanent, hand-picked players), Dor (linked), Itay (linked).
+    // Default rows: community (permanent, hand-picked player), FPL Lad (permanent, Alfie's automatic pick — no
+    // picker), Dor (linked), Itay (linked).
     await openCard(admin, 'settings.battle');
     await admin.getByText('עדיין לא הוגדר קרב').waitFor();
     const teamIds = admin.getByLabel('Team ID של הקבוצה');
@@ -1396,11 +1397,10 @@ async function journeys(browser) {
     await teamIds.nth(0).fill(DEMO.normal);
     await teamIds.nth(1).fill(DEMO.vice);
     await admin.getByText('Fantasyonerim HQ').first().waitFor(); // preview of the linked team
-    for (let i = 0; i < 2; i++) {
-      await admin.getByRole('button', { name: 'בחירת שחקן' }).first().click();
-      await admin.getByLabel('חיפוש לפי שם שחקן').fill('a');
-      await admin.locator('dialog[open] ul li button').first().click();
-    }
+    await admin.getByRole('button', { name: 'בחירת שחקן' }).first().click();
+    await admin.getByLabel('חיפוש לפי שם שחקן').fill('a');
+    await admin.locator('dialog[open] ul li button').first().click();
+    assert((await admin.getByRole('button', { name: 'בחירת שחקן' }).count()) === 0, 'no FPL Lad picker');
     await admin.getByRole('button', { name: 'שמירת קרב הקפטנים' }).click();
     await admin.getByText('נשמר', { exact: true }).first().waitFor();
     // Collapsing is remembered per card on this device, and survives a reload.
@@ -2000,8 +2000,16 @@ async function journeys(browser) {
       await admin.locator('[data-card="settings.battle"][data-open=false]').waitFor();
       await admin.route(`${API}/v1/captain-battle`, unpicked);
       await admin.goto(`${WEB}/live/?view=captains`);
-      const row = admin.getByTestId('battle-not-picked').first();
-      await row.waitFor();
+      await admin.getByTestId('battle-not-picked').first().waitFor();
+      // FPL Lad's row is Alfie's automatic pick: no "Pick" for it, only for the community row.
+      assert(
+        (await admin.getByTestId('battle-not-picked').getByRole('link').count()) === 1,
+        'one "Pick" link (community), none for FPL Lad',
+      );
+      const row = admin
+        .locator('ol > li')
+        .filter({ hasText: 'קפטן הקהילה' })
+        .getByTestId('battle-not-picked');
       assert((await row.textContent())?.includes(label()), 'admin sees the not-picked text');
       const pick = row.getByRole('link', { name: 'לבחירה' });
       const box = await pick.boundingBox();
@@ -5497,6 +5505,25 @@ async function seasonJourneys(browser, userPage) {
           'הקפטן של FPL Lad',
         'FPL Lad default label',
       );
+      // FPL Lad's captain is Alfie's automatic pick: no picker, no Team ID / source switch, read-only "not picked yet".
+      const lad = card.locator('li[data-battle-kind=fpl_lad]');
+      assert(
+        (await lad.getByRole('button', { name: 'בחירת שחקן' }).count()) === 0,
+        'FPL Lad: no player picker',
+      );
+      assert((await lad.getByLabel('Team ID של הקבוצה').count()) === 0, 'FPL Lad: no Team ID field');
+      assert((await lad.getByRole('tab').count()) === 0, 'FPL Lad: no source switch');
+      assert((await lad.getByRole('radio').count()) === 0, 'FPL Lad: no source radios');
+      assert(
+        (await lad.getByTestId('fpl-lad-pick').getAttribute('data-picked')) === 'false' &&
+          (await lad.getByTestId('fpl-lad-pick').textContent()).includes('עוד לא נבחר'),
+        'FPL Lad: "not picked yet"',
+      );
+      await lad.getByText('נבחר אוטומטית על ידי אלפי').waitFor();
+      // The link opens the "Ask Alfie (FPL Lad)" card and its automatic captain section.
+      await lad.getByTestId('fpl-lad-settings').click();
+      await a.locator('[data-card="settings.assistant"][data-open=true]').waitFor();
+      await a.getByTestId('alfie-captain').waitFor();
       // Every row has a tag field whose placeholder shows the default.
       const tags = card.getByTestId('battle-tag');
       assert((await tags.count()) === 4, 'a tag input per row');
@@ -5536,7 +5563,10 @@ async function seasonJourneys(browser, userPage) {
       );
       assert(put.entries[4].tag === 'VIP' && put.entries[0].tag === null, 'tag saved; empty → null');
       assert(put.entries[1].label === 'הקפטן של FPL Lad', 'FPL Lad row sent');
-      assert(put.entries[1].playerId === null, 'a permanent row saves without a player (playerId null)');
+      assert(
+        put.entries[1].source === 'player' && put.entries[1].playerId === null,
+        'FPL Lad is sent as loaded (player, not picked yet)',
+      );
       assert(put.entries[0].playerId !== null, 'the picked community player is sent');
       // Reload: the saved tag is back in the editor.
       await a.reload();
@@ -6558,10 +6588,23 @@ async function voteJourneys(browser, userPage) {
       watch(ap, 'share');
       await ap.goto(`${WEB}/admin/?card=battle`);
       await openCard(ap, 'settings.battle');
-      // Saving for ANOTHER gameweek drops the community / FPL Lad picks the admin did not touch (one GW each).
+      // Saving for ANOTHER gameweek drops the community pick the admin did not touch (one GW). FPL Lad is Alfie's
+      // automatic pick: read-only here, always sent back exactly as loaded.
+      {
+        const lad = ap.locator('[data-battle-kind=fpl_lad]');
+        assert(
+          (await lad.getByRole('button', { name: /בחירת שחקן|Højlund|Raya/ }).count()) === 0,
+          'no FPL Lad picker',
+        );
+        assert((await lad.getByLabel('Team ID של הקבוצה').count()) === 0, 'no FPL Lad Team ID');
+        assert(
+          (await lad.getByTestId('fpl-lad-pick').getAttribute('data-picked')) === 'true',
+          'FPL Lad pick shown',
+        );
+      }
       const rowOf = (kind) => ap.locator(`[data-battle-kind=${kind}]`);
       const gwField = ap.getByTestId('battle-event');
-      const hint = ap.getByText('שלא שונו יתנקו');
+      const hint = ap.getByText('אם לא שונתה, תתנקה');
       const saveBattle = async () => {
         const n = a.V.battlePuts.length;
         await ap.getByRole('button', { name: 'שמירת קרב הקפטנים' }).click();
@@ -6589,13 +6632,16 @@ async function voteJourneys(browser, userPage) {
       await gwField.fill(String(EV + 1));
       await hint.waitFor();
       body = await saveBattle();
-      assert(picks(body).community === null && picks(body).fpl_lad === null, 'untouched picks cleared');
+      assert(
+        picks(body).community === null && picks(body).fpl_lad === star[0].id,
+        'untouched community pick cleared; FPL Lad sent as loaded',
+      );
       assert(
         body.entries.find((e) => e.label === 'הבחירה של דנה').playerId === star[1].id,
         'custom player kept',
       );
-      // After the save the form shows what the server stored: both permanent rows empty, no stale names.
-      for (const kind of ['community', 'fpl_lad']) {
+      // After the save the form shows what the server stored: the community row empty, no stale name.
+      for (const kind of ['community']) {
         await ap
           .waitForFunction(
             (k) => {
@@ -6613,10 +6659,10 @@ async function voteJourneys(browser, userPage) {
       await rowOf('community').getByTestId('battle-tag').fill('קהילה!');
       body = await saveBattle();
       assert(
-        picks(body).community === null && picks(body).fpl_lad === null,
-        'second save keeps them cleared',
+        picks(body).community === null && picks(body).fpl_lad === star[0].id,
+        'second save keeps the community pick cleared',
       );
-      // Another GW, then a community pick, then more GW edits: the touched pick survives, FPL Lad (untouched) is cleared.
+      // Another GW, then a community pick, then more GW edits: the touched pick survives, FPL Lad is as loaded.
       await reopen();
       await gwField.fill(String(EV + 1));
       await rowOf('community')
@@ -6628,7 +6674,7 @@ async function voteJourneys(browser, userPage) {
       await gwField.fill(String(EV + 1));
       body = await saveBattle();
       assert(
-        picks(body).community === 9002 && picks(body).fpl_lad === null,
+        picks(body).community === 9002 && picks(body).fpl_lad === star[0].id,
         `touched pick kept: ${JSON.stringify(picks(body))}`,
       );
       await reopen();
